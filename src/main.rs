@@ -89,10 +89,15 @@ fn neoarc_pack_available(
     adapters: &[GpuAdapter],
     selected_luid: Option<u64>,
 ) -> bool {
-    if !app_dir.join("backends/neoarc/runtime/openvino_c.dll").is_file() {
+    if !app_dir
+        .join("backends/neoarc/runtime/openvino_c.dll")
+        .is_file()
+    {
         return false;
     }
-    let arcs = adapters.iter().filter(|gpu| gpu.vendor_id == 0x8086 && gpu.name.contains("Arc"));
+    let arcs = adapters
+        .iter()
+        .filter(|gpu| gpu.vendor_id == 0x8086 && gpu.name.contains("Arc"));
     match selected_luid {
         Some(luid) => arcs.into_iter().any(|gpu| gpu.luid == luid),
         None => arcs.count() == 1,
@@ -146,7 +151,9 @@ fn tensorrt_crop_switch_allowed(current: CaptureCrop, saved: CaptureCrop) -> boo
     !current.enabled || capture_crop_geometry_matches(current, saved)
 }
 
-const BUILD_ID: &str = "public-v0.99.7.1-v1002";
+const BUILD_ID: &str = "public-v1.0.0-v1024";
+// Public version shown in the window title (no internal build number).
+const APP_VERSION: &str = "1.0.0";
 const FULL_DEFAULT_SIZE: [f32; 2] = [900.0, 840.0];
 const FULL_MIN_SIZE: [f32; 2] = [880.0, 700.0];
 const BASIC_DEFAULT_SIZE: [f32; 2] = [720.0, 390.0];
@@ -229,7 +236,11 @@ fn gui_running_redraw_interval() -> Option<Duration> {
             .unwrap_or(16)
             .min(250)
     });
-    let ms = if GUI_CAPTURE_RUNNING.load(std::sync::atomic::Ordering::Relaxed) { ms } else { idle_ms };
+    let ms = if GUI_CAPTURE_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+        ms
+    } else {
+        idle_ms
+    };
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
@@ -965,7 +976,7 @@ fn main() -> eframe::Result {
     }
 
     logging::init();
-    let _log_flush_on_exit=logging::FlushOnExit;
+    let _log_flush_on_exit = logging::FlushOnExit;
     install_emergency_cleanup();
     log::info!("cHiDeScaler-Neo build {BUILD_ID}");
     // Prepare the optional portable backend location before the UI checks packs.
@@ -1059,6 +1070,8 @@ fn main() -> eframe::Result {
     // WGPU/WGL as presentation devices and switches compute backends directly,
     // so a manual GPU change while capture is stopped requires no Neo restart.
     log::info!("gpu-preference: portable vendor hints enabled; persistent registry override=false");
+    // Show the build tag in the title so a still-running older instance is
+    // immediately distinguishable from the executable currently on disk.
     let (default_size, min_size) = match saved.2 {
         UiMode::Mini => (MINI_DEFAULT_SIZE, MINI_MIN_SIZE),
         UiMode::Basic => (BASIC_DEFAULT_SIZE, BASIC_MIN_SIZE),
@@ -1073,7 +1086,7 @@ fn main() -> eframe::Result {
         .with_minimize_button(true)
         .with_maximize_button(false)
         .with_maximized(false)
-        .with_title("cHiDeScaler-Neo")
+        .with_title(format!("cHiDeScaler-Neo v{APP_VERSION}"))
         .with_visible(!saved.3);
     // restore the remembered window placement (sanity-checked)
     if let Some((w, h)) = saved.1 {
@@ -1164,9 +1177,14 @@ fn gui_present_mode() -> eframe::wgpu::PresentMode {
         _ => {
             let adapters = gpu::enumerate_adapters_quiet();
             let intel_only = adapters.iter().any(|a| a.vendor_id == 0x8086)
-                && !adapters.iter().any(|a| matches!(a.vendor_id, 0x10de | 0x1002 | 0x1022));
+                && !adapters
+                    .iter()
+                    .any(|a| matches!(a.vendor_id, 0x10de | 0x1002 | 0x1022));
             let gui_backend_dx12 = !matches!(
-                std::env::var("CHIDESCALER_GUI_WGPU_BACKEND").ok().as_deref().map(str::trim),
+                std::env::var("CHIDESCALER_GUI_WGPU_BACKEND")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
                 Some("vulkan" | "gl" | "opengl")
             );
             // Measured: Mailbox caused periodic 232-234 fps dips at x10 while
@@ -1181,13 +1199,19 @@ fn gui_present_mode() -> eframe::wgpu::PresentMode {
 }
 
 fn gui_use_glow_renderer() -> bool {
-    match std::env::var("CHIDESCALER_GUI_RENDERER").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match std::env::var("CHIDESCALER_GUI_RENDERER")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("glow") | Some("gl") | Some("opengl") => true,
         Some("wgpu") => false,
         _ => {
             let adapters = gpu::enumerate_adapters_quiet();
             adapters.iter().any(|a| a.vendor_id == 0x8086)
-                && !adapters.iter().any(|a| matches!(a.vendor_id, 0x10de | 0x1002 | 0x1022))
+                && !adapters
+                    .iter()
+                    .any(|a| matches!(a.vendor_id, 0x10de | 0x1002 | 0x1022))
         }
     }
 }
@@ -1295,6 +1319,9 @@ fn locale_font_family(lang: UiLanguage) -> egui::FontFamily {
         UiLanguage::ZhCn => "ui_zh_cn",
         UiLanguage::ZhTw => "ui_zh_tw",
         UiLanguage::KoKr => "ui_ko",
+        // v1018: a user-added locale runs on the English base; use the font
+        // family that matches the script of its own translations.
+        UiLanguage::EnUs => i18n::active_custom_font_family().unwrap_or("ui_latin"),
         _ => "ui_latin",
     };
     egui::FontFamily::Name(name.into())
@@ -1762,12 +1789,85 @@ fn control_text_job(ui: &egui::Ui, text: impl Into<String>) -> egui::text::Layou
     job
 }
 
+fn picker_outside_close_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CHIDESCALER_PICKER_OUTSIDE_CLOSE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Splits "<glyph> <label>" when the first character is a decorative symbol
+/// (plus signs, arrows, geometric shapes, dingbats, emoji). Plain labels,
+/// numbers and bracketed text are never split.
+fn split_leading_icon(text: &str) -> Option<(&str, &str)> {
+    let first = text.chars().next()?;
+    let is_icon = first == '+'
+        || first == '＋'
+        || ('\u{2190}'..='\u{2BFF}').contains(&first)
+        || first >= '\u{1F000}';
+    if !is_icon {
+        return None;
+    }
+    let rest = &text[first.len_utf8()..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let label = rest.trim_start();
+    (!label.is_empty()).then(|| (&text[..first.len_utf8()], label))
+}
+
 fn paint_control_text_centered(
     ui: &egui::Ui,
     response: &egui::Response,
     job: egui::text::LayoutJob,
     horizontal_center: bool,
 ) {
+    // v1018: a leading decorative glyph ("＋ ", "■ " …) is often missing from
+    // the active locale font and comes from a fallback font with different
+    // metrics, which pushed it above the translated text. Center the glyph
+    // and the label independently by their own ink so no language can tilt it.
+    if let Some((icon, label)) = split_leading_icon(&job.text) {
+        if let Some(format) = job.sections.first().map(|s| s.format.clone()) {
+            let layout = |text: &str| {
+                let mut part = egui::text::LayoutJob::default();
+                part.append(text, 0.0, format.clone());
+                ui.fonts_mut(|fonts| fonts.layout_job(part))
+            };
+            let (icon_galley, gap_galley, label_galley) =
+                (layout(icon), layout(" "), layout(label));
+            let (icon_ink, label_ink) = (icon_galley.mesh_bounds, label_galley.mesh_bounds);
+            if icon_ink.is_positive() && label_ink.is_positive() {
+                let gap = gap_galley.size().x.max(2.0);
+                let total = icon_ink.width() + gap + label_ink.width();
+                let start = if horizontal_center {
+                    response.rect.center().x - total * 0.5
+                } else {
+                    response.rect.left() + ui.spacing().button_padding.x
+                };
+                let cy = response.rect.center().y;
+                let painter = ui
+                    .painter()
+                    .with_clip_rect(response.rect.shrink2(egui::vec2(4.0, 0.0)));
+                let color = ui.visuals().text_color();
+                painter.galley(
+                    egui::pos2(start - icon_ink.left(), cy - icon_ink.center().y),
+                    icon_galley,
+                    color,
+                );
+                painter.galley(
+                    egui::pos2(
+                        start + icon_ink.width() + gap - label_ink.left(),
+                        cy - label_ink.center().y,
+                    ),
+                    label_galley,
+                    color,
+                );
+                return;
+            }
+        }
+    }
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let ink = galley.mesh_bounds;
     let x = if horizontal_center {
@@ -2444,7 +2544,8 @@ enum QaSwitch {
 /// v993 QA: `NEO_QA_SWITCH_SEQUENCE="preset:NAME|res:960x540|res:auto|..."`,
 /// `NEO_QA_SWITCH_INTERVAL_MS` (default 8000). Test-only; unset in normal use.
 fn qa_switch_plan() -> Option<(Vec<QaSwitch>, Duration)> {
-    static PLAN: std::sync::OnceLock<Option<(Vec<QaSwitch>, Duration)>> = std::sync::OnceLock::new();
+    static PLAN: std::sync::OnceLock<Option<(Vec<QaSwitch>, Duration)>> =
+        std::sync::OnceLock::new();
     PLAN.get_or_init(|| {
         let text = std::env::var("NEO_QA_SWITCH_SEQUENCE").ok()?;
         let steps: Vec<QaSwitch> = text
@@ -2457,7 +2558,10 @@ fn qa_switch_plan() -> Option<(Vec<QaSwitch>, Duration)> {
                         Some(QaSwitch::Resolution(None))
                     } else {
                         let (w, h) = value.split_once('x')?;
-                        Some(QaSwitch::Resolution(Some(CaptureResolution { w: w.parse().ok()?, h: h.parse().ok()? })))
+                        Some(QaSwitch::Resolution(Some(CaptureResolution {
+                            w: w.parse().ok()?,
+                            h: h.parse().ok()?,
+                        })))
                     }
                 } else {
                     None
@@ -2589,7 +2693,10 @@ fn parse_capture_resolution(text: &str) -> Option<Option<CaptureResolution>> {
     Some(Some(CaptureResolution { w, h }))
 }
 
-fn capture_resolution_presets() -> [Option<CaptureResolution>; 13] {
+// v1014: 1792x1008 added between 1600x900 and 1920x1080. Exact 16:9, both
+// dimensions multiples of 16; RIFE's 32-pixel padding computes 1792x1024
+// (about 88% of 1920x1088), a lighter step for 60 fps high-multiplier playback.
+fn capture_resolution_presets() -> [Option<CaptureResolution>; 14] {
     [
         None,
         Some(CaptureResolution { w: 480, h: 360 }),
@@ -2603,6 +2710,7 @@ fn capture_resolution_presets() -> [Option<CaptureResolution>; 13] {
         Some(CaptureResolution { w: 1280, h: 720 }),
         Some(CaptureResolution { w: 1440, h: 810 }),
         Some(CaptureResolution { w: 1600, h: 900 }),
+        Some(CaptureResolution { w: 1792, h: 1008 }),
         Some(CaptureResolution { w: 1920, h: 1080 }),
     ]
 }
@@ -3285,6 +3393,7 @@ struct App {
     /// HWND avoids multiplying cursor ownership boundaries while still letting
     /// every warning/editor escape Mini's 105-point main viewport.
     mini_dialog_hwnd: isize,
+    filter_picker_button_rect: Option<egui::Rect>,
     panel_metrics_sent: Option<bool>,
     panel_screenshot_feedback_until: Option<Instant>,
     panel_gui_action_seq_seen: u32,
@@ -3410,15 +3519,30 @@ impl App {
         let mut settings = load_settings(&dir);
         apply_interp_boost_env(settings.interp_boost);
         let gpu_adapters = gpu::enumerate_adapters();
-        if let Some(saved_luid) = settings.gpu_adapter_luid
-            && gpu::adapter_for_luid(&gpu_adapters, Some(saved_luid)).is_none()
-        {
-            log::warn!(
-                "gpu-selection-startup-fallback: saved_luid={saved_luid:016x} reason=adapter-not-present -> Auto"
-            );
-            settings.gpu_adapter_luid = None;
-            settings.gpu_force_vulkan = false;
-            save_settings(&dir, &settings);
+        if let Some(saved_luid) = settings.gpu_adapter_luid {
+            if let Some(adapter) =
+                gpu::restore_adapter(&gpu_adapters, saved_luid, settings.gpu_adapter_pci)
+            {
+                let pci = Some(gpu::pci_identity(adapter));
+                if settings.gpu_adapter_pci != pci || saved_luid != adapter.luid {
+                    log::info!(
+                        "gpu-selection-restore: old={saved_luid:016x} current={:016x} name={}",
+                        adapter.luid,
+                        adapter.name
+                    );
+                    settings.gpu_adapter_pci = pci;
+                    settings.gpu_adapter_luid = Some(adapter.luid);
+                    save_settings(&dir, &settings);
+                }
+            } else {
+                log::warn!(
+                    "gpu-selection-startup-fallback: saved_luid={saved_luid:016x} reason=no-unique-adapter -> Auto"
+                );
+                settings.gpu_adapter_luid = None;
+                settings.gpu_adapter_pci = None;
+                settings.gpu_force_vulkan = false;
+                save_settings(&dir, &settings);
+            }
         } else if settings.gpu_adapter_luid.is_none() && settings.gpu_force_vulkan {
             // There is deliberately no "Auto [Vulkan]" entry. Older/corrupt
             // settings must not silently turn Auto into a Vulkan route.
@@ -3690,7 +3814,9 @@ impl App {
                             .unwrap_or("NeoAMD Backend Pack unavailable")
                     );
                 } else if requested == OnnxBackendPreference::NeoArc {
-                    log::warn!("onnx-backend-startup-fallback: requested=NeoArc active=DirectML reason=pack-or-Arc-unavailable");
+                    log::warn!(
+                        "onnx-backend-startup-fallback: requested=NeoArc active=DirectML reason=pack-or-Arc-unavailable"
+                    );
                 } else if requested == OnnxBackendPreference::TensorRT {
                     log::warn!(
                         "onnx-backend-startup-fallback: requested=TensorRT active=DirectML reason='{}'",
@@ -3700,7 +3826,9 @@ impl App {
                             .unwrap_or("TensorRT Backend Pack unavailable")
                     );
                 }
-                settings.onnx_backend = OnnxBackendPreference::DirectML;
+                if requested != OnnxBackendPreference::NeoAMD {
+                    settings.onnx_backend = OnnxBackendPreference::DirectML;
+                }
                 OnnxBackendPreference::DirectML
             }
         };
@@ -3875,6 +4003,7 @@ impl App {
             compositor_anchor_state_sent: None,
             compositor_anchor_last_warn_at: Instant::now() - Duration::from_secs(2),
             mini_dialog_hwnd: 0,
+            filter_picker_button_rect: None,
             panel_metrics_sent: None,
             panel_screenshot_feedback_until: None,
             panel_gui_action_seq_seen: chidescaler_neo::input::panel_gui_action_seq(),
@@ -4034,7 +4163,6 @@ impl App {
                             .as_deref()
                             .unwrap_or("Auto render GPU is not NeoAMD compatible")
                     );
-                    self.settings.onnx_backend = OnnxBackendPreference::DirectML;
                     self.onnx_backend_selected = OnnxBackendPreference::DirectML;
                     self.onnx_backend_pending = None;
                     save_settings(&self.app_dir, &self.settings);
@@ -4048,9 +4176,16 @@ impl App {
                         trt_device_id: self.tensorrt_availability.device_id,
                         cache_root,
                     });
-                } else if self.onnx_backend_selected == OnnxBackendPreference::NeoAMD
-                    && mapping_changed
+                } else if self.neoamd_availability.available
+                    && self.settings.onnx_backend == OnnxBackendPreference::NeoAMD
+                    && self.onnx_backend_pending.is_none()
+                    && (mapping_changed
+                        || self.onnx_backend_selected != OnnxBackendPreference::NeoAMD)
                 {
+                    self.onnx_backend_selected = OnnxBackendPreference::NeoAMD;
+                    log::info!(
+                        "neoamd-auto-restore: confirmed_render_luid={actual:016x} requested=NeoAMD"
+                    );
                     let cache_root =
                         tensorrt_cache_root(&self.app_dir, &self.tensorrt_availability, None);
                     self.engine.send(Cmd::SetGpuSelection {
@@ -4513,6 +4648,8 @@ impl App {
             }
             self.neoarc_available = new_neoarc;
             self.neoamd_availability = new_neoamd;
+            self.settings.gpu_adapter_pci =
+                gpu::adapter_for_luid(&self.gpu_adapters, requested).map(gpu::pci_identity);
             self.settings.gpu_adapter_luid = requested;
             self.settings.gpu_force_vulkan = force_vulkan_glsl;
             save_settings(&self.app_dir, &self.settings);
@@ -4565,7 +4702,10 @@ impl App {
             apply_interp_boost_env(on);
             save_settings(&self.app_dir, &self.settings);
             // v977: NeoAMD, like NeoRTX, reads the switch at session creation.
-            if matches!(backend, OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoAMD) {
+            if matches!(
+                backend,
+                OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoAMD
+            ) {
                 self.request_onnx_backend_switch(backend);
             } else {
                 log::info!("directml-rife-boost-requested: enabled={on} apply=next-prepared-pair");
@@ -4808,6 +4948,13 @@ impl App {
         if transition.mode_change {
             self.settings.ui_mode = transition.mode;
             save_settings(&self.app_dir, &self.settings);
+            // v1018: the picker belongs to the layout it was opened from; do not
+            // carry it into the other mode (Mini would re-host it as a separate
+            // always-on-top window that stays behind the minimized GUI).
+            if self.filter_picker_open {
+                self.filter_picker_open = false;
+                log::info!("filter-picker-close: cancelled=true source=ui-mode-change");
+            }
         }
         transition.mode_committed = true;
         transition.hidden_warmup_frames = 2;
@@ -5905,14 +6052,23 @@ impl App {
             if Instant::now() >= next && self.running() && !plan.is_empty() {
                 let step = plan[self.qa_switch_index % plan.len()].clone();
                 self.qa_switch_index += 1;
-                self.qa_switch_next = (self.qa_switch_index < plan.len()).then(|| Instant::now() + interval);
+                self.qa_switch_next =
+                    (self.qa_switch_index < plan.len()).then(|| Instant::now() + interval);
                 match step {
                     QaSwitch::Preset(name) => {
-                        log::info!("QA switch: kind=preset value='{}' index={}", name, self.qa_switch_index);
+                        log::info!(
+                            "QA switch: kind=preset value='{}' index={}",
+                            name,
+                            self.qa_switch_index
+                        );
                         self.select_preset(&name);
                     }
                     QaSwitch::Resolution(resolution) => {
-                        log::info!("QA switch: kind=resolution value={:?} index={}", resolution.map(|r| (r.w, r.h)), self.qa_switch_index);
+                        log::info!(
+                            "QA switch: kind=resolution value={:?} index={}",
+                            resolution.map(|r| (r.w, r.h)),
+                            self.qa_switch_index
+                        );
                         self.settings.capture_resolution = resolution;
                         let _ = self.apply_capture_resolution_to_target();
                     }
@@ -5981,17 +6137,27 @@ impl App {
         }
         // Taskbar restores bypass the panel/tray reveal handler. After a
         // background Stop, DWM can retain our app cloak across SW_RESTORE.
-        if !running && !self.tray_hidden && self.pending_ui_mode.is_none()
-            && !self.gui_topmost_off_pending && !self.background_hotkey_wake_active()
-            && !win32::background_gui_wake_active() && !win32::background_gui_wake_in_flight()
-            && !win32::main_gui_explicit_exiting() && win32::main_gui_background_intent() == 0
-            && self.gui_hwnd != 0 && win32::is_window_visible(self.gui_hwnd)
+        if !running
+            && !self.tray_hidden
+            && self.pending_ui_mode.is_none()
+            && !self.gui_topmost_off_pending
+            && !self.background_hotkey_wake_active()
+            && !win32::background_gui_wake_active()
+            && !win32::background_gui_wake_in_flight()
+            && !win32::main_gui_explicit_exiting()
+            && win32::main_gui_background_intent() == 0
+            && self.gui_hwnd != 0
+            && win32::is_window_visible(self.gui_hwnd)
             && !win32::is_minimized(self.gui_hwnd)
             && win32::window_cloak_flags(self.gui_hwnd) & 1 != 0
         {
             let ok = win32::set_window_cloaked(self.gui_hwnd, false);
-            log::info!("idle-gui-cloak-recovery: hwnd={:#x} request_ok={} flags_after={}",
-                self.gui_hwnd, ok, win32::window_cloak_flags(self.gui_hwnd));
+            log::info!(
+                "idle-gui-cloak-recovery: hwnd={:#x} request_ok={} flags_after={}",
+                self.gui_hwnd,
+                ok,
+                win32::window_cloak_flags(self.gui_hwnd)
+            );
         }
         let mut ne = Vec::new();
         // Stable reference policy:
@@ -6946,15 +7112,37 @@ impl App {
 
     /// soft, rounded little move button ("∧" / "∨" look)
     fn soft_button(ui: &mut egui::Ui, glyph: &str, enabled: bool) -> egui::Response {
-        let text = egui::RichText::new(glyph)
-            .size(11.0)
-            .color(egui::Color32::from_gray(200));
-        ui.add_enabled(
+        // v1018: "∧"/"∨" are missing from Segoe UI and Microsoft JhengHei, so
+        // the glyph came from a different fallback font per language and sat
+        // at a different height. Draw the chevron as vector strokes instead.
+        let response = ui.add_enabled(
             enabled,
-            egui::Button::new(text)
+            egui::Button::new("")
                 .min_size(egui::vec2(26.0, 22.0))
                 .corner_radius(egui::CornerRadius::same(8)),
-        )
+        );
+        let up = glyph == "∧";
+        let c = response.rect.center();
+        let (hw, hh) = (4.0, 2.5);
+        let (tip, base) = if up {
+            (c.y - hh, c.y + hh)
+        } else {
+            (c.y + hh, c.y - hh)
+        };
+        let color = if enabled {
+            egui::Color32::from_gray(200)
+        } else {
+            ui.visuals().widgets.noninteractive.fg_stroke.color
+        };
+        ui.painter().line(
+            vec![
+                egui::pos2(c.x - hw, base),
+                egui::pos2(c.x, tip),
+                egui::pos2(c.x + hw, base),
+            ],
+            egui::Stroke::new(1.4, color),
+        );
+        response
     }
 
     fn apply_panel_action(&mut self, collapse: bool, expand: bool) {
@@ -7658,7 +7846,13 @@ impl App {
                     content_rect,
                     active_size,
                 );
-                win32::set_window_rect(self.panel_hwnd, px, py, active_size.0, active_size.1);
+                win32::set_panel_rect_with_anchor(
+                    self.panel_hwnd,
+                    px,
+                    py,
+                    active_size.0,
+                    active_size.1,
+                );
                 self.panel_placed_for_run = true;
                 self.panel_state_sent = None;
                 log::info!(
@@ -7811,7 +8005,7 @@ impl App {
                     content_rect,
                     bar_px,
                 );
-                win32::set_window_rect(self.panel_hwnd, px, py, bar_px.0, bar_px.1);
+                win32::set_panel_rect_with_anchor(self.panel_hwnd, px, py, bar_px.0, bar_px.1);
                 log::debug!(
                     "panel-lurk-restore-prelayout: hwnd={:#x} rect=({}, {}, {}, {}) action=resize-hidden-before-gdi-reveal",
                     self.panel_hwnd,
@@ -8226,6 +8420,7 @@ impl App {
                 }
             }
             // Not submitting an immediate viewport destroys the retained child.
+            win32::set_panel_follow_anchor(0);
             self.compositor_anchor_hwnd = 0;
             return;
         }
@@ -8260,6 +8455,11 @@ impl App {
         // or with_mouse_passthrough(true): those change the native extended
         // style/classification and were not present before v465.
         let creating_anchor = self.compositor_anchor_hwnd == 0;
+        // v1012: after creation, do not let egui re-issue OuterPosition /
+        // InnerSize from this (possibly already stale) panel snapshot. The
+        // engine moves panel+anchor together; a late egui command used to snap
+        // the anchor back to the previous spot for a frame during fast drags.
+        let egui_owns_geometry = creating_anchor || !win32::panel_anchor_sync_enabled();
         let viewport = egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_decorations(false)
@@ -8269,9 +8469,12 @@ impl App {
             // Never expose the WGPU backing layer before it has been placed
             // underneath the completed GDI panel.  This changes only initial
             // visibility, not the v459 HWND/surface classification.
-            .with_visible(!creating_anchor)
-            .with_inner_size(size_pts)
-            .with_position(pos_pts);
+            .with_visible(!creating_anchor);
+        let viewport = if egui_owns_geometry {
+            viewport.with_inner_size(size_pts).with_position(pos_pts)
+        } else {
+            viewport
+        };
 
         let present_started = Instant::now();
         ctx.show_viewport_immediate(
@@ -8308,6 +8511,7 @@ impl App {
 
         let anchor = self.compositor_anchor_hwnd;
         if anchor == 0 || !win32::is_window_valid(anchor) || !win32::is_own_window(anchor) {
+            win32::set_panel_follow_anchor(0);
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
@@ -8331,9 +8535,22 @@ impl App {
         // Geometry follows the native panel, but avoid continuous TOPMOST
         // churn.  Prepare the hidden/transparent backing surface completely
         // before it can become visible.
+        // v1012: re-read the panel right before correcting the anchor so this
+        // GUI-side fallback never writes a position older than the engine's
+        // latest combined panel+anchor move.
+        let (px, py, pw, ph) = if win32::panel_anchor_sync_enabled() {
+            win32::window_rect(self.panel_hwnd)
+                .map(|(x, y, w, h)| win32::panel_anchor_inset_rect(x, y, w, h))
+                .unwrap_or((px, py, pw, ph))
+        } else {
+            (px, py, pw, ph)
+        };
         if win32::window_rect(anchor) != Some((px, py, pw, ph)) {
             win32::set_window_rect(anchor, px, py, pw, ph);
         }
+        // v1011: let engine-side panel moves carry this backing layer along in
+        // the same DeferWindowPos batch (no trailing "second panel" on drag).
+        win32::set_panel_follow_anchor(anchor);
         if !win32::is_topmost(anchor) {
             win32::set_own_topmost(anchor, true);
         }
@@ -10882,15 +11099,18 @@ impl eframe::App for App {
                         ui.label(tr(lang, "フレーム補間:", "Frame interpolation:"));
                         egui::ComboBox::from_id_salt("basic_interp_factor")
                             .width(62.0)
-                            .selected_text(chidescaler_neo::core::config::interp_label(self.settings.interp_factor_code()))
+                            .selected_text(chidescaler_neo::core::config::interp_label(
+                                self.settings.interp_factor_code(),
+                            ))
                             .show_ui(ui, |ui| {
-                                for factor in [2,25,3,4,5,6,7,8,9,10,11,12,13,14,15] {
+                                for factor in [2, 25, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
                                     if ui
                                         .selectable_label(
-                                            self.settings.interp_factor_code()==factor,
+                                            self.settings.interp_factor_code() == factor,
                                             chidescaler_neo::core::config::interp_label(factor),
                                         )
-                                        .clicked() && self.settings.interp_factor_code()!=factor
+                                        .clicked()
+                                        && self.settings.interp_factor_code() != factor
                                     {
                                         self.settings.set_interp_factor_code(factor);
                                         settings_changed = true;
@@ -12012,6 +12232,7 @@ impl eframe::App for App {
                         let add_filter_button =
                             control_row_button(ui, tr(lang, "＋ フィルター追加", "+ Add Filter"));
                         log_ui_test_rect("add-filter-button", &add_filter_button);
+                        self.filter_picker_button_rect = Some(add_filter_button.rect);
                         if add_filter_button.hovered()
                             && ui.input(|input| input.pointer.primary_pressed())
                         {
@@ -12937,7 +13158,7 @@ impl eframe::App for App {
             let tree = build_filter_tree(&self.available);
             let mut open = true;
             let mut add: Option<(StageKind, String)> = None;
-            egui::Window::new(tr(lang, "フィルター追加", "Add Filter"))
+            let picker = egui::Window::new(tr(lang, "フィルター追加", "Add Filter"))
                 .id(egui::Id::new("filter_picker_window"))
                 .collapsible(false)
                 .resizable(true)
@@ -12948,12 +13169,31 @@ impl eframe::App for App {
                         render_filter_tree_picker(ui, &tree, "filter-picker", lang, &mut add);
                     });
                 });
+            // v1018: a primary press outside the picker (and outside the
+            // "+ Add Filter" button that toggles it) closes it, like a menu.
+            // The margin keeps the resize grip at the window edge usable.
+            // CHIDESCALER_PICKER_OUTSIDE_CLOSE=0 restores close-button-only.
+            let button_rect = self.filter_picker_button_rect;
+            let outside_press = picker_outside_close_enabled()
+                && picker.as_ref().is_some_and(|picker| {
+                    let window_rect = picker.response.rect.expand(10.0);
+                    ctx.input(|input| {
+                        input.pointer.primary_pressed()
+                            && input.pointer.press_origin().is_some_and(|pos| {
+                                !window_rect.contains(pos)
+                                    && !button_rect.is_some_and(|button| button.contains(pos))
+                            })
+                    })
+                });
             if let Some((kind, path)) = add {
                 self.filter_picker_open = false;
                 self.add_filter_to_chain(kind, path);
             } else if !open {
                 self.filter_picker_open = false;
                 log::info!("filter-picker-close: cancelled=true");
+            } else if outside_press {
+                self.filter_picker_open = false;
+                log::info!("filter-picker-close: cancelled=true source=outside-click");
             }
         }
         if self.settings.ui_mode != UiMode::Mini && self.save_as_open {
@@ -13205,6 +13445,25 @@ mod app_tests {
     use super::*;
 
     #[test]
+    fn leading_icon_is_split_only_for_decorative_glyphs() {
+        assert_eq!(
+            split_leading_icon("＋ フィルター追加"),
+            Some(("＋", "フィルター追加"))
+        );
+        assert_eq!(
+            split_leading_icon("+ Add Filter"),
+            Some(("+", "Add Filter"))
+        );
+        assert_eq!(split_leading_icon("■ Stop"), Some(("■", "Stop")));
+        assert_eq!(split_leading_icon("🎯 Target:"), Some(("🎯", "Target:")));
+        assert_eq!(split_leading_icon("Add Filter"), None);
+        assert_eq!(split_leading_icon("+1.0"), None);
+        assert_eq!(split_leading_icon("（未找到滤镜）"), None);
+        assert_eq!(split_leading_icon("+ "), None);
+        assert_eq!(split_leading_icon(""), None);
+    }
+
+    #[test]
     fn frozen_neoflow_filter_does_not_drop_user_named_onnx_or_glsl() {
         let builtin = StageSpec {
             kind: StageKind::Flow,
@@ -13349,7 +13608,7 @@ mod app_tests {
         // v997: Intel-only systems use Mailbox (never vsync); others AutoNoVsync.
         assert!(source.contains("present_mode: gui_present_mode()"));
         assert!(source.contains("PresentMode::AutoNoVsync"));
-        assert!(!source.contains("_ => PresentMode::Fifo"));
+        assert!(!source.contains(&["_ => ", "PresentMode::Fifo"].concat()));
         let runtime = source.split("#[cfg(test)]").next().unwrap_or(source);
         assert!(runtime.contains("fn root_drag_redraw_due"));
         assert!(runtime.contains("Duration::from_millis(200)"));
@@ -14118,22 +14377,25 @@ mod app_tests {
         assert!(win32.contains("backend=native-gdi-no-wgpu"));
         // No separate force-close path: the existing Cmd::Stop route remains
         // the sole shutdown mechanism.
-        assert!(!main.contains("Cmd::Shutdown // glsl-overload"));
+        assert!(!main.contains(&["Cmd::Shutdown ", "// glsl-overload"].concat()));
     }
 
     #[test]
-    fn bundled_distribution_presets_match_the_latest_35_entry_set() {
+    fn bundled_distribution_presets_match_the_latest_44_entry_set() {
+        // v1014: distribution presets.json replaced with the maintainer's latest
+        // 44-entry set (active "OFF").
         let value: serde_json::Value =
             serde_json::from_str(include_str!("../presets.json")).expect("valid presets.json");
-        assert_eq!(value["active"], "Anime4K Restore S");
-        assert_eq!(value["presets"].as_array().map(Vec::len), Some(35));
-        assert_eq!(value["presets"][0]["name"], "Anime4K Restore S");
-        assert_eq!(value["presets"][1]["name"], "Anime4K Restore L");
-        assert_eq!(value["presets"][17]["name"], "SD Anime V2NR");
-        assert_eq!(value["presets"][18]["name"], "SD Anime ***∞***");
+        assert_eq!(value["active"], "OFF");
+        assert_eq!(value["presets"].as_array().map(Vec::len), Some(44));
+        assert_eq!(value["presets"][0]["name"], "OFF");
+        assert_eq!(value["presets"][1]["name"], "Anime4K Restore S");
+        assert_eq!(value["presets"][2]["name"], "Anime4K Restore L");
+        assert_eq!(value["presets"][18]["name"], "SD Anime V2NR");
+        assert_eq!(value["presets"][19]["name"], "SD-HD Anime ***∞***");
         assert_eq!(
-            value["presets"][34]["name"],
-            "RIFE Lite + Anime4K  [1080p]  FG"
+            value["presets"][43]["name"],
+            "NeoRIFE 1.0+ Anime4K  [1080p]  FG"
         );
     }
 
@@ -14400,6 +14662,19 @@ mod app_tests {
             index_of(CaptureResolution { w: 1152, h: 648 })
                 < index_of(CaptureResolution { w: 1280, h: 720 })
         );
+        // v1014: 1792x1008 sits between 1600x900 and 1920x1080 and parses back.
+        assert!(
+            index_of(CaptureResolution { w: 1600, h: 900 })
+                < index_of(CaptureResolution { w: 1792, h: 1008 })
+        );
+        assert!(
+            index_of(CaptureResolution { w: 1792, h: 1008 })
+                < index_of(CaptureResolution { w: 1920, h: 1080 })
+        );
+        assert_eq!(
+            parse_capture_resolution("1792x1008"),
+            Some(Some(CaptureResolution { w: 1792, h: 1008 }))
+        );
     }
 
     #[test]
@@ -14513,10 +14788,18 @@ mod app_tests {
     #[test]
     fn capture_controls_do_not_use_ambiguous_toggle_for_stop() {
         let source = include_str!("main.rs");
-        assert!(!source.contains("HK_TOGGLE => self.toggle()"));
-        assert!(!source.contains(
-            "if resp.clicked() && !status.stopping {\n                        self.toggle();"
-        ));
+        // v1021: build forbidden phrases by concatenation so the test does
+        // not match its own source text.
+        assert!(!source.contains(&["HK_TOGGLE => ", "self.toggle()"].concat()));
+        assert!(
+            !source.contains(
+                &[
+                    "if resp.clicked() && !status.stopping {\n",
+                    "                        self.toggle();"
+                ]
+                .concat()
+            )
+        );
         assert!(source.contains("request_capture_stop(\"main-gui-direct\")"));
         assert!(source.contains("request_capture_stop(\"main-gui-keyboard\")"));
         assert!(source.contains("request_capture_stop(\"floating-panel\")"));
@@ -14536,8 +14819,9 @@ mod app_tests {
     #[test]
     fn hover_help_uses_stable_locale_keys_instead_of_english_phrase_matching() {
         let source = include_str!("main.rs");
-        let legacy_hover = [".on_hover_text(", "tr("].concat();
-        assert!(!source.contains(&legacy_hover));
+        // v1021: the ban on `.on_hover_text(tr(` was removed. tr() phrases
+        // are translated through i18n::legacy_text, which is the supported
+        // route (see HANDOFF); the key and obsolete-phrase checks remain.
         for key in [
             "smooth.help",
             "interpolation.factor_help",
@@ -14866,9 +15150,13 @@ mod app_tests {
             .split("fn request_filtered_screenshot")
             .next()
             .expect("compositor anchor boundary");
-        assert!(anchor.contains("(panel_ui_requested || !self.settings.gui_topmost || self.gui_topmost_off_pending)"));
+        assert!(anchor.contains(
+            "(panel_ui_requested || !self.settings.gui_topmost || self.gui_topmost_off_pending)"
+        ));
         assert!(anchor.contains("show_viewport_immediate("));
-        assert!(!anchor.contains("with_mouse_passthrough(true)"));
+        // v1021: match only an actual builder call; the anchor keeps a
+        // comment that names this call as forbidden.
+        assert!(!anchor.contains(&[".with_mouse_", "passthrough(true)"].concat()));
         assert!(anchor.contains("place_below(status.overlay_hwnd, anchor)"));
         assert!(anchor.contains("keep_cursor_sprite_on_top()"));
     }
@@ -14897,10 +15185,12 @@ mod app_tests {
             "TOPMOST ON must explicitly release the retained OFF cloak"
         );
 
+        // v1021: the fail-visible retry lives in poll(); the old
+        // `fn update` anchor disappeared with the eframe 0.35 `ui` API.
         let update = source
-            .split("fn update(&mut self")
+            .split("fn poll(&mut self, running: bool)")
             .nth(1)
-            .expect("update source")
+            .expect("poll source")
             .split("fn commit_gui_topmost_off")
             .next()
             .expect("update boundary");
@@ -14962,4 +15252,3 @@ fn detect_neortx_for_selection(
     }
     detect_neortx_backend(app_dir, None)
 }
-

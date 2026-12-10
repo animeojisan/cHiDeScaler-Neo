@@ -26,7 +26,24 @@
           "path": "shaders/Anime4K/Anime4K_Restore_CNN_S.glsl",
           "enabled": true
         }
-      ]
+      ],
+      "aspect_correction": {
+        "enabled": false,
+        "mode": "manual",
+        "width_scale": 1.0,
+        "height_scale": 1.0
+      },
+      "crop": {
+        "enabled": false,
+        "left": 0,
+        "top": 0,
+        "right": 0,
+        "bottom": 0
+      },
+      "capture_resolution": {
+        "w": 1920,
+        "h": 1080
+      }
     },
     {
       "name": "Anime4K Restore L",
@@ -840,18 +857,13 @@
       "name": "NeoRIFE XS + Anime4K  [1080p]  FG",
       "chain": [
         {
-          "kind": "onnx",
-          "path": "models/RIFE/NeoRIFE_v1_6_Lite50_fp16.onnx",
-          "enabled": true
-        },
-        {
           "kind": "glsl",
           "path": "shaders/Anime4K/Anime4K_Restore_CNN_M.glsl",
           "enabled": true
         },
         {
-          "kind": "glsl",
-          "path": "shaders/Anime4K/Anime4K_Upscale_CNN_x2_M.glsl",
+          "kind": "onnx",
+          "path": "models/RIFE/NeoRIFE_v1_6_Lite50_fp16.onnx",
           "enabled": true
         }
       ],
@@ -873,18 +885,13 @@
       "name": "NeoRIFE S + Anime4K  [1080p]  FG",
       "chain": [
         {
-          "kind": "onnx",
-          "path": "models/RIFE/NeoRIFE_v1_6_Lite75_fp16.onnx",
-          "enabled": true
-        },
-        {
           "kind": "glsl",
           "path": "shaders/Anime4K/Anime4K_Restore_CNN_M.glsl",
           "enabled": true
         },
         {
-          "kind": "glsl",
-          "path": "shaders/Anime4K/Anime4K_Upscale_CNN_x2_M.glsl",
+          "kind": "onnx",
+          "path": "models/RIFE/NeoRIFE_v1_6_Lite75_fp16.onnx",
           "enabled": true
         }
       ],
@@ -906,18 +913,13 @@
       "name": "NeoRIFE + Anime4K  [1080p]  FG",
       "chain": [
         {
-          "kind": "onnx",
-          "path": "models/RIFE/NeoRIFE_v1_6_fp16.onnx",
-          "enabled": true
-        },
-        {
           "kind": "glsl",
           "path": "shaders/Anime4K/Anime4K_Restore_CNN_M.glsl",
           "enabled": true
         },
         {
-          "kind": "glsl",
-          "path": "shaders/Anime4K/Anime4K_Upscale_CNN_x2_M.glsl",
+          "kind": "onnx",
+          "path": "models/RIFE/NeoRIFE_v1_6_fp16.onnx",
           "enabled": true
         }
       ],
@@ -939,18 +941,13 @@
       "name": "NeoRIFE 1.0+ Anime4K  [1080p]  FG",
       "chain": [
         {
-          "kind": "onnx",
-          "path": "models/RIFE/NeoRIFE_fp16.onnx",
-          "enabled": true
-        },
-        {
           "kind": "glsl",
           "path": "shaders/Anime4K/Anime4K_Restore_CNN_M.glsl",
           "enabled": true
         },
         {
-          "kind": "glsl",
-          "path": "shaders/Anime4K/Anime4K_Upscale_CNN_x2_M.glsl",
+          "kind": "onnx",
+          "path": "models/RIFE/NeoRIFE_fp16.onnx",
           "enabled": true
         }
       ],

@@ -182,5 +182,20 @@
   "dlssnr.save": "保存",
   "dlssnr.live_help": "変更は即時反映されます。補正値の上限は1.00です。「保存」は現在選択中のDLSSNRプリセットへ調整値だけを記憶します。通常プリセットにはDLSSNRのON/OFF状態を保存しません。",
   "dlssnr.auto_mask_help": "DLSSNRモデル自身の自動マスク機能を有効にし、映像内の領域ごとにNRの適用を自動調整します。判定基準は公開されておらず、効果はランタイムや映像内容に依存します。",
-  "dlssnr.ui_correction_help": "ゲーム内の文字・HUDなどUI領域に対するNR補正をランタイムへ要求します。Neoはゲーム側のUI専用マスク／バッファを取得していないため、効果はランタイムや映像内容に依存します。"
+  "dlssnr.ui_correction_help": "ゲーム内の文字・HUDなどUI領域に対するNR補正をランタイムへ要求します。Neoはゲーム側のUI専用マスク／バッファを取得していないため、効果はランタイムや映像内容に依存します。",
+  "interpolation.boost": "ブースト",
+  "interpolation.boost_help": "対応するRIFE系モデルが高速化されます。\nx2.5以上で効果があります。画質はわずかに変わります。",
+  "load_detection.title": "負荷検知",
+  "load_detection.help": "ON: 深刻な高負荷が続いた場合に保護停止します。OFF: 自動停止だけを無効にし、再生は継続します。",
+  "capture.target_missing": "キャプチャ対象が見つかりません。",
+  "filter.settings": "フィルター調整",
+  "tensorrt.engine_building": "TensorRT用エンジンを作成中",
+  "tensorrt.engine_current": "現在のONNX用エンジンを作成しています。",
+  "tensorrt.engine_waiting_next": "次のONNXの処理開始を待っています。",
+  "tensorrt.engine_label": "エンジン",
+  "tensorrt.engine_elapsed": "エンジン作成経過時間",
+  "tensorrt.stop_requested": "停止要求を受け付けました。現在のTensorRT処理が完了し次第停止します。",
+  "tensorrt.switch_failed": "TensorRTへの切替に失敗したため、現在のバックエンドを継続しています",
+  "tensorrt.backend_help": "NVIDIA Tensor Coreで実行。未対応モデルはDirectMLへ戻ります。",
+  "neoarc.backend_help": "Intel Arc用のGPU推論です。未対応モデルや失敗時はDirectMLへ戻ります。"
 }

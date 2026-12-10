@@ -6,8 +6,9 @@
 
 use crate::capture::wgc::{FrameBuf, WgcSource};
 use crate::core::config::{
-    AspectCorrectionMode, CaptureCrop, HdrSdrMode, OnnxBackendPreference, ScaleMode, StageKind,
-    StageSpec, sanitize_aspect_correction_scale, interp_capacity, interp_ratio, normalize_interp_code, INTERP_25_CODE,
+    AspectCorrectionMode, CaptureCrop, HdrSdrMode, INTERP_25_CODE, OnnxBackendPreference,
+    ScaleMode, StageKind, StageSpec, interp_capacity, interp_ratio, normalize_interp_code,
+    sanitize_aspect_correction_scale,
 };
 use crate::core::metrics::Metrics;
 use crate::overlay::window::OverlayWindow;
@@ -61,7 +62,8 @@ const NEOFLOW_QUEUE_MAX: usize = 1;
 // CHIDESCALER_INTERP_QUEUE_MAX=16 restores the v952 behavior.
 const ONNX_INTERP_QUEUE_MAX: usize = 3;
 fn onnx_interp_queue_max() -> usize {
-    std::env::var("CHIDESCALER_INTERP_QUEUE_MAX").ok()
+    std::env::var("CHIDESCALER_INTERP_QUEUE_MAX")
+        .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| (1..=16).contains(v))
         .unwrap_or(ONNX_INTERP_QUEUE_MAX)
@@ -1565,17 +1567,27 @@ fn content_diag_capture(frame: &FrameBuf) {
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Option<St>> = Mutex::new(None);
-    if !*ENABLED.get_or_init(|| std::env::var("CHIDESCALER_CONTENT_DIAG").ok().as_deref() != Some("off")) {
+    if !*ENABLED
+        .get_or_init(|| std::env::var("CHIDESCALER_CONTENT_DIAG").ok().as_deref() != Some("off"))
+    {
         return;
     }
-    let Some(sig) = frame_signature(frame) else { return };
+    let Some(sig) = frame_signature(frame) else {
+        return;
+    };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((frame.w as u64) << 32 | frame.h as u64);
     for b in &sig.luma {
         h = (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
     }
     let Ok(mut guard) = ST.lock() else { return };
     let now = Instant::now();
-    let st = guard.get_or_insert_with(|| St { hash: 0, last: now, same_since: None, frames_same: 0, warned_ms: 0 });
+    let st = guard.get_or_insert_with(|| St {
+        hash: 0,
+        last: now,
+        same_since: None,
+        frames_same: 0,
+        warned_ms: 0,
+    });
     if now.duration_since(st.last) > Duration::from_secs(3) {
         st.same_since = None;
         st.frames_same = 0;
@@ -1591,14 +1603,21 @@ fn content_diag_capture(frame: &FrameBuf) {
             st.warned_ms = ms;
             log::warn!(
                 "content-diag-capture-static: static_ms={} identical_frames={} size={}x{} (frames arriving, source picture unchanged)",
-                ms, st.frames_same, frame.w, frame.h
+                ms,
+                st.frames_same,
+                frame.w,
+                frame.h
             );
         }
     } else {
         if let Some(since) = st.same_since.take() {
             let ms = now.duration_since(since).as_millis();
             if ms >= 1000 {
-                log::info!("content-diag-capture-static-end: static_ms={} identical_frames={}", ms, st.frames_same);
+                log::info!(
+                    "content-diag-capture-static-end: static_ms={} identical_frames={}",
+                    ms,
+                    st.frames_same
+                );
             }
         }
         st.hash = h;
@@ -2174,6 +2193,10 @@ struct Session {
     // path may block inside SwapBuffers for several milliseconds.
     last_present_started: Instant,
     dml_early_tail_logged: bool,
+    // v1009: snapshot of the per-tick interpolation stage query (see interp_stage_query_v1009).
+    interp_query_cache: Option<InterpStageQuery>,
+    // v1009: GL imports of NeoAMD/NeoRTX interpolation outputs, by geometry.
+    neoamd_interp_imports: Vec<(u64, (i32, i32))>,
     neoarc_early_tail_logged: bool,
     queue_gap_bridged: u64,
     last_present_refresh: Option<u64>,
@@ -2204,6 +2227,9 @@ struct Session {
     /// This prevents a black flash while a newly-selected ONNX filter warms up.
     hide_source_pending: bool,
     src_was_topmost: bool,
+    /// v1008: the windowed/PIP source was promoted just under the overlay at
+    /// start (not fullscreen, not WGC composite-safe).
+    source_topmost_promoted: bool,
     /// Immutable outer-window rectangle captured before any Neo-initiated
     /// capture-resolution resize. Never rebase this during the session.
     source_restore_rect: Option<(i32, i32, i32, i32)>,
@@ -2329,7 +2355,7 @@ struct Session {
     smooth_pacer: SmoothPacer,
     /// Exact source-cadence presentation slot for a non-interpolated frame.
     paced_present_deadline: Option<Instant>,
-    intel_early_present_prepare:u8,
+    intel_early_present_prepare: u8,
     flow_output_cadence: FlowOutputCadence,
     present_cadence: PresentCadence,
     cap_diag: CapDiag,
@@ -2412,6 +2438,14 @@ struct Session {
     /// drain. The ideal is used only while interp_present_deadline still
     /// equals the carried deadline, so any reset elsewhere discards it.
     interp_catchup_carry: Option<(Instant, Instant)>,
+    /// v1013: driver-forced vertical sync detected on the cooperative-slot
+    /// path (every present blocks ~one refresh). While active, each refresh
+    /// presents only the newest due slot; the rest are skipped unpresented.
+    vsync_cap_active: bool,
+    vsync_cap_sum_ms: f64,
+    vsync_cap_n: usize,
+    vsync_cap_skipped: usize,
+    vsync_cap_window: Option<Instant>,
     /// v981: retired interpolation input buffers (8MB at 1080p RGBA) reused
     /// for the next frame copy / pre-chain readback, so the render thread no
     /// longer faults in fresh zeroed pages for every source frame.
@@ -2469,7 +2503,7 @@ struct Session {
     last_resample_submit_ms: f64,
     last_post_submit_ms: f64,
     last_interp_post_ready_ms: f64,
-    interp_timing:Option<crate::render::interp_timing::AsyncInterpTiming>,
+    interp_timing: Option<crate::render::interp_timing::AsyncInterpTiming>,
     last_pacer_wait_ms: f64,
     last_present_call_ms: f64,
     /// v992: fence after the previous present (GL frame-latency limit).
@@ -2530,7 +2564,7 @@ struct GlslResponsivenessGuard {
     admission_phase: u8,
     last_log: Instant,
     skipped_since_log: u32,
-    gui_hold_since:Option<Instant>,
+    gui_hold_since: Option<Instant>,
 }
 
 impl Default for GlslResponsivenessGuard {
@@ -2543,7 +2577,7 @@ impl Default for GlslResponsivenessGuard {
             admission_phase: 0,
             last_log: Instant::now() - Duration::from_secs(5),
             skipped_since_log: 0,
-            gui_hold_since:None,
+            gui_hold_since: None,
         }
     }
 }
@@ -2577,7 +2611,7 @@ impl GlslResponsivenessGuard {
         self.healthy_since = None;
         self.admission_phase = 0;
         self.skipped_since_log = 0;
-        self.gui_hold_since=None;
+        self.gui_hold_since = None;
     }
 
     fn observe_processed(
@@ -2669,12 +2703,18 @@ impl GlslResponsivenessGuard {
         }
     }
 
-    fn pause_for_gui(&mut self,requested:bool,now:Instant)->bool{
-        if !requested{self.gui_hold_since=None;return false;}
-        let since=self.gui_hold_since.get_or_insert(now);
-        if now.saturating_duration_since(*since)>=Duration::from_millis(100){
-            *since=now;false
-        }else{true}
+    fn pause_for_gui(&mut self, requested: bool, now: Instant) -> bool {
+        if !requested {
+            self.gui_hold_since = None;
+            return false;
+        }
+        let since = self.gui_hold_since.get_or_insert(now);
+        if now.saturating_duration_since(*since) >= Duration::from_millis(100) {
+            *since = now;
+            false
+        } else {
+            true
+        }
     }
 
     fn should_skip_frame(&mut self) -> bool {
@@ -3473,14 +3513,24 @@ struct InterpPeriodHold {
 
 fn hold_interp_source_period(hold: &mut InterpPeriodHold, raw: f64, generation: u64) -> f64 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("CHIDESCALER_INTERP_PERIOD_HOLD").ok().as_deref() != Some("off")) {
+    if !*ON.get_or_init(|| {
+        std::env::var("CHIDESCALER_INTERP_PERIOD_HOLD")
+            .ok()
+            .as_deref()
+            != Some("off")
+    }) {
         return raw;
     }
     if !raw.is_finite() || raw <= 0.0 {
         return raw;
     }
     if hold.current <= 0.0 || hold.generation != generation {
-        *hold = InterpPeriodHold { current: raw, candidate: raw, count: 0, generation };
+        *hold = InterpPeriodHold {
+            current: raw,
+            candidate: raw,
+            count: 0,
+            generation,
+        };
         return raw;
     }
     let rel = |a: f64, b: f64| ((a - b) / b).abs();
@@ -3499,7 +3549,9 @@ fn hold_interp_source_period(hold: &mut InterpPeriodHold, raw: f64, generation: 
     if hold.count >= needed {
         log::info!(
             "interp-period-hold: adopted old_ms={:.3} new_ms={:.3} after={} pairs",
-            hold.current * 1000.0, raw * 1000.0, hold.count
+            hold.current * 1000.0,
+            raw * 1000.0,
+            hold.count
         );
         hold.current = raw;
         hold.count = 0;
@@ -3519,7 +3571,12 @@ fn refine_24_25_period(period: f64, samples: &[i64]) -> f64 {
     const P24: f64 = 1.0 / 24.0;
     const P23: f64 = 1001.0 / 24000.0;
     let is_family = [P25, P24, P23].iter().any(|p| (period - p).abs() < 1e-6);
-    if !is_family || std::env::var("CHIDESCALER_CADENCE_2425_MEAN").ok().as_deref() == Some("off") {
+    if !is_family
+        || std::env::var("CHIDESCALER_CADENCE_2425_MEAN")
+            .ok()
+            .as_deref()
+            == Some("off")
+    {
         return period;
     }
     // Direct intervals only (33-48 ms); missed-picture multiples are excluded.
@@ -3612,14 +3669,22 @@ fn refresh_limited_output_ratio(
     refresh_hz: Option<f64>,
 ) -> f64 {
     let (Some(period), Some(refresh)) = (source_period_s, refresh_hz) else {
-        return if requested==INTERP_25_CODE{2.5}else{requested as f64};
+        return if requested == INTERP_25_CODE {
+            2.5
+        } else {
+            requested as f64
+        };
     };
     if !period.is_finite()
         || !refresh.is_finite()
         || !(1.0 / 240.0..=0.2).contains(&period)
         || !(20.0..=1000.0).contains(&refresh)
     {
-        return if requested==INTERP_25_CODE{2.5}else{requested as f64};
+        return if requested == INTERP_25_CODE {
+            2.5
+        } else {
+            requested as f64
+        };
     }
     // The GUI multiplier is a processing contract, not a request to fill the
     // monitor. x2 must remain exactly two outputs per source interval (24p ->
@@ -3629,7 +3694,14 @@ fn refresh_limited_output_ratio(
     // 60Hz monitor. ONNX interpolation no longer uses this helper: x2-x5 are
     // strict processing multipliers regardless of display refresh.
     let display_ratio = refresh * period;
-    display_ratio.clamp(1.0, if requested==INTERP_25_CODE{2.5}else{requested as f64})
+    display_ratio.clamp(
+        1.0,
+        if requested == INTERP_25_CODE {
+            2.5
+        } else {
+            requested as f64
+        },
+    )
 }
 
 /// ONNX interpolation multiplier is a processing contract.  x2/x3/x4/x5
@@ -3637,14 +3709,20 @@ fn refresh_limited_output_ratio(
 /// of monitor refresh or a transient source-period estimate.  Presentation may
 /// naturally drop/hold frames when the selected multiplier exceeds the display
 /// refresh, but inference cadence must not silently change the user's setting.
-fn onnx_output_ratio(requested:u32,source_period_s:Option<f64>,refresh_hz:Option<f64>)->f64{
-    let ratio=interp_ratio(requested);
-    if requested==INTERP_25_CODE{
-        if let(Some(period),Some(refresh))=(source_period_s,refresh_hz){
-            let matched=period*refresh;
+fn onnx_output_ratio(requested: u32, source_period_s: Option<f64>, refresh_hz: Option<f64>) -> f64 {
+    let ratio = interp_ratio(requested);
+    if requested == INTERP_25_CODE {
+        if let (Some(period), Some(refresh)) = (source_period_s, refresh_hz) {
+            let matched = period * refresh;
             // 23.976/24 sources and 59.94/60 displays may differ slightly.
             // Only the explicit fractional mode follows a nearby display clock.
-            if period.is_finite()&&refresh.is_finite()&&(20.0..=1000.0).contains(&refresh)&&(matched/2.5-1.0).abs()<=0.02{return matched;}
+            if period.is_finite()
+                && refresh.is_finite()
+                && (20.0..=1000.0).contains(&refresh)
+                && (matched / 2.5 - 1.0).abs() <= 0.02
+            {
+                return matched;
+            }
         }
     }
     ratio
@@ -3662,17 +3740,28 @@ fn refresh_limited_interp_code(code: u32, source_period_s: f64, refresh_hz: Opti
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Opt-in only (=on): the user prefers rendering above the display rate
     // (perceived smoothness), so the default keeps the selected multiplier.
-    if !*ON.get_or_init(|| std::env::var("CHIDESCALER_INTERP_REFRESH_CAP").ok().as_deref() == Some("on")) {
+    if !*ON.get_or_init(|| {
+        std::env::var("CHIDESCALER_INTERP_REFRESH_CAP")
+            .ok()
+            .as_deref()
+            == Some("on")
+    }) {
         return code;
     }
     refresh_limited_interp_code_core(code, source_period_s, refresh_hz)
 }
 
-fn refresh_limited_interp_code_core(code: u32, source_period_s: f64, refresh_hz: Option<f64>) -> u32 {
+fn refresh_limited_interp_code_core(
+    code: u32,
+    source_period_s: f64,
+    refresh_hz: Option<f64>,
+) -> u32 {
     if code == INTERP_25_CODE {
         return code;
     }
-    let Some(refresh) = refresh_hz.filter(|r| r.is_finite() && (20.0..=1000.0).contains(r)) else { return code };
+    let Some(refresh) = refresh_hz.filter(|r| r.is_finite() && (20.0..=1000.0).contains(r)) else {
+        return code;
+    };
     if !source_period_s.is_finite() || source_period_s <= 0.0 {
         return code;
     }
@@ -3693,12 +3782,12 @@ struct FlowOutputCadence {
     /// (x10 at 240 Hz: ~215 fps, rising latency, queue-gap resets). With this
     /// set, a small lateness (<= LATE_REBASE_SLOTS) moves the grid to `now`
     /// once instead; later pairs then have the trunk time built in.
-    late_rebase:bool,
-    late_rebase_count:u64,
-    fractional_onnx:bool,
-    fractional_submit_deadline:Option<Instant>,
-    fractional_exact_correction:f64,
-    fractional_started:bool,
+    late_rebase: bool,
+    late_rebase_count: u64,
+    fractional_onnx: bool,
+    fractional_submit_deadline: Option<Instant>,
+    fractional_exact_correction: f64,
+    fractional_started: bool,
     next_phase: Option<f64>,
     phase_step: f64,
     next_present: Option<Instant>,
@@ -3720,7 +3809,7 @@ struct FlowOutputCadence {
 /// v956: absolute DWM refresh index containing "now" (for honest FPS).
 fn dwm_refresh_index() -> Option<(u64, f64)> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
     use windows::Win32::System::Performance::QueryPerformanceCounter;
     unsafe {
         let mut info = DWM_TIMING_INFO {
@@ -3737,7 +3826,9 @@ fn dwm_refresh_index() -> Option<(u64, f64)> {
         let whole = since.div_euclid(info.qpcRefreshPeriod as i128);
         let mut freq = 0i64;
         windows::Win32::System::Performance::QueryPerformanceFrequency(&mut freq).ok()?;
-        if freq <= 0 { return None; }
+        if freq <= 0 {
+            return None;
+        }
         let refresh_s = info.qpcRefreshPeriod as f64 / freq as f64;
         Some(((info.cRefresh as i128 + whole).max(0) as u64, refresh_s))
     }
@@ -3745,12 +3836,20 @@ fn dwm_refresh_index() -> Option<(u64, f64)> {
 
 /// v956: vblank phase alignment for output rate == refresh rate (default on).
 fn vblank_align_enabled() -> bool {
-    std::env::var("CHIDESCALER_INTERP_VBLANK_ALIGN").ok().as_deref() != Some("off")
+    // v1022: unit tests must not depend on the live monitor's DWM timing.
+    if cfg!(test) {
+        return false;
+    }
+    std::env::var("CHIDESCALER_INTERP_VBLANK_ALIGN")
+        .ok()
+        .as_deref()
+        != Some("off")
 }
 
 /// v956: where inside a refresh interval presents should land (0..1).
 fn vblank_target_fraction() -> f64 {
-    std::env::var("CHIDESCALER_INTERP_VBLANK_PHASE").ok()
+    std::env::var("CHIDESCALER_INTERP_VBLANK_PHASE")
+        .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.05 && *v <= 0.95)
         .unwrap_or(0.45)
@@ -3760,7 +3859,7 @@ fn vblank_target_fraction() -> f64 {
 /// phase set of this cadence away from the compositor latch.
 fn vblank_phase_error_s(deadline: Instant, period_s: f64) -> Option<f64> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     unsafe {
         let mut info = DWM_TIMING_INFO {
@@ -3828,7 +3927,9 @@ fn vblank_phase_error_s(deadline: Instant, period_s: f64) -> Option<f64> {
             let shift = (k as f64 / samples as f64 - 0.5) * refresh_s;
             let c = clearance(shift);
             // Prefer the smallest move among (nearly) equally safe positions.
-            if c > best_clear + 0.000_05 || ((c - best_clear).abs() <= 0.000_05 && shift.abs() < best_shift.abs()) {
+            if c > best_clear + 0.000_05
+                || ((c - best_clear).abs() <= 0.000_05 && shift.abs() < best_shift.abs())
+            {
                 best_clear = c;
                 best_shift = shift;
             }
@@ -3839,15 +3940,30 @@ fn vblank_phase_error_s(deadline: Instant, period_s: f64) -> Option<f64> {
     }
 }
 
-fn intel_interp_outputs_are_independent(outputs:&[PreparedInterpGpuOutput])->bool{
- if outputs.is_empty(){return false;}
- // These descriptors are created only by the validated B570 WGL or NeoArc
- // bridge. Old DML external-memory, CUDA, AMD and RTX paths remain unchanged.
- let wgl=outputs.iter().all(|s|s.key&(1u64<<63)!=0&&s.texture.is_none());
- let arc=outputs.iter().all(|s|s.texture.is_some());
- if wgl{return outputs.iter().enumerate().all(|(i,a)|outputs[..i].iter().all(|b|a.key!=b.key));}
- if arc{return outputs.iter().enumerate().all(|(i,a)|outputs[..i].iter().all(|b|a.texture.unwrap().tex!=b.texture.unwrap().tex));}
- false
+fn intel_interp_outputs_are_independent(outputs: &[PreparedInterpGpuOutput]) -> bool {
+    if outputs.is_empty() {
+        return false;
+    }
+    // These descriptors are created only by the validated B570 WGL or NeoArc
+    // bridge. Old DML external-memory, CUDA, AMD and RTX paths remain unchanged.
+    let wgl = outputs
+        .iter()
+        .all(|s| s.key & (1u64 << 63) != 0 && s.texture.is_none());
+    let arc = outputs.iter().all(|s| s.texture.is_some());
+    if wgl {
+        return outputs
+            .iter()
+            .enumerate()
+            .all(|(i, a)| outputs[..i].iter().all(|b| a.key != b.key));
+    }
+    if arc {
+        return outputs.iter().enumerate().all(|(i, a)| {
+            outputs[..i]
+                .iter()
+                .all(|b| a.texture.unwrap().tex != b.texture.unwrap().tex)
+        });
+    }
+    false
 }
 
 fn gpu_interp_slot_policy(factor: u32, timestep_count: usize) -> (bool, bool) {
@@ -3878,50 +3994,103 @@ fn gpu_interp_slot_policy_for_path(
 }
 
 impl FlowOutputCadence {
-    fn onnx_fractional_phases(&mut self,ratio:f64)->Vec<f32>{
-        self.fractional_onnx=true;
-        let ratio=if ratio.is_finite(){ratio.clamp(2.45,2.55)}else{2.5};let step=1./ratio;
-        if self.next_phase.is_none()||self.phase_step<=0.||((step-self.phase_step)/self.phase_step).abs()>0.02{
-            self.next_phase=Some(1.-(ratio.ceil()-1.)*step);self.next_present=None;self.fractional_started=false;
+    fn onnx_fractional_phases(&mut self, ratio: f64) -> Vec<f32> {
+        self.fractional_onnx = true;
+        let ratio = if ratio.is_finite() {
+            ratio.clamp(2.45, 2.55)
+        } else {
+            2.5
+        };
+        let step = 1. / ratio;
+        if self.next_phase.is_none()
+            || self.phase_step <= 0.
+            || ((step - self.phase_step) / self.phase_step).abs() > 0.02
+        {
+            self.next_phase = Some(1. - (ratio.ceil() - 1.) * step);
+            self.next_present = None;
+            self.fractional_started = false;
         }
-        if (step-0.4).abs()<1e-12{
-            if (self.phase_step-step).abs()>1e-12{
-                let phase=self.next_phase.unwrap();let canonical=[0.,0.2,0.4].into_iter().min_by(|a,b|((a-phase).abs()).total_cmp(&(b-phase).abs())).unwrap();
-                self.fractional_exact_correction=canonical-phase;
-                log::info!("fractional-grid-exact-lock: old_phase={:.9} phase={:.9} correction_source_frames={:.9} gradual={} output_clock_preserved=true",phase,canonical,canonical-phase,(canonical-phase).abs()>0.01);
+        if (step - 0.4).abs() < 1e-12 {
+            if (self.phase_step - step).abs() > 1e-12 {
+                let phase = self.next_phase.unwrap();
+                let canonical = [0., 0.2, 0.4]
+                    .into_iter()
+                    .min_by(|a, b| ((a - phase).abs()).total_cmp(&(b - phase).abs()))
+                    .unwrap();
+                self.fractional_exact_correction = canonical - phase;
+                log::info!(
+                    "fractional-grid-exact-lock: old_phase={:.9} phase={:.9} correction_source_frames={:.9} gradual={} output_clock_preserved=true",
+                    phase,
+                    canonical,
+                    canonical - phase,
+                    (canonical - phase).abs() > 0.01
+                );
             }
-            let remaining=self.fractional_exact_correction;
-            if remaining.abs()>1e-12{
+            let remaining = self.fractional_exact_correction;
+            if remaining.abs() > 1e-12 {
                 // Large startup offsets converge with <=0.002 source-frame
                 // adjustments per pair. Only the final <=0.01 is snapped.
-                let correction=if remaining.abs()<=0.01{remaining}else{remaining.clamp(-0.002,0.002)};
-                let phase=(self.next_phase.unwrap()+correction).max(0.);self.fractional_exact_correction-=correction;
-                self.next_phase=Some(if self.fractional_exact_correction.abs()<1e-12{
-                    self.fractional_exact_correction=0.;[0.,0.2,0.4].into_iter().min_by(|a,b|((a-phase).abs()).total_cmp(&(b-phase).abs())).unwrap()
-                }else{phase});
+                let correction = if remaining.abs() <= 0.01 {
+                    remaining
+                } else {
+                    remaining.clamp(-0.002, 0.002)
+                };
+                let phase = (self.next_phase.unwrap() + correction).max(0.);
+                self.fractional_exact_correction -= correction;
+                self.next_phase = Some(if self.fractional_exact_correction.abs() < 1e-12 {
+                    self.fractional_exact_correction = 0.;
+                    [0., 0.2, 0.4]
+                        .into_iter()
+                        .min_by(|a, b| ((a - phase).abs()).total_cmp(&(b - phase).abs()))
+                        .unwrap()
+                } else {
+                    phase
+                });
             }
-        }else{self.fractional_exact_correction=0.;}
-        self.phase_step=step;
-        let mut phase=self.next_phase.unwrap();let mut phases=Vec::with_capacity(3);
-        while phase<=1.+1e-9{phases.push(phase.min(1.)as f32);phase+=step;}
+        } else {
+            self.fractional_exact_correction = 0.;
+        }
+        self.phase_step = step;
+        let mut phase = self.next_phase.unwrap();
+        let mut phases = Vec::with_capacity(3);
+        while phase <= 1. + 1e-9 {
+            phases.push(phase.min(1.) as f32);
+            phase += step;
+        }
         // No artificial lower bound: 23.976 -> 60 occasionally needs a
         // valid phase very close to zero to maintain the display time grid.
-        self.next_phase=Some(phase-1.);phases
+        self.next_phase = Some(phase - 1.);
+        phases
     }
-    fn fractional_start(&mut self,now:Instant,source_period:f64,first_phase:f32)->Option<Instant>{
-        if !self.fractional_onnx||self.fractional_started{return None;}
-        self.fractional_started=true;
+    fn fractional_start(
+        &mut self,
+        now: Instant,
+        source_period: f64,
+        first_phase: f32,
+    ) -> Option<Instant> {
+        if !self.fractional_onnx || self.fractional_started {
+            return None;
+        }
+        self.fractional_started = true;
         // A fixed causal lookahead prevents the 3-output/2-output boundary
         // from alternately starving a ready display slot. Added once per start.
-        let guard=if source_period.is_finite(){(source_period*first_phase as f64).clamp(0.,0.05)}else{0.};
-        let deadline=now+Duration::from_secs_f64(guard);self.next_present=Some(deadline);
+        let guard = if source_period.is_finite() {
+            (source_period * first_phase as f64).clamp(0., 0.05)
+        } else {
+            0.
+        };
+        let deadline = now + Duration::from_secs_f64(guard);
+        self.next_present = Some(deadline);
         // A preceding integer clock must not rebase away this causal guard
         // when reserve_present_deadline sees the new fractional period.
-        self.present_period_s=source_period*self.phase_step;self.last_present_started=None;self.fractional_submit_deadline=None;
+        self.present_period_s = source_period * self.phase_step;
+        self.last_present_started = None;
+        self.fractional_submit_deadline = None;
         Some(deadline)
     }
     fn phases(&mut self, output_ratio: f64) -> Vec<f32> {
-        self.fractional_onnx=false;self.fractional_started=false;
+        self.fractional_onnx = false;
+        self.fractional_started = false;
         let ratio = output_ratio.max(1.0);
         let step = 1.0 / ratio;
         if self.next_phase.is_none()
@@ -4015,8 +4184,11 @@ impl FlowOutputCadence {
         // subsequent outputs wait for their 1/factor slots.
         let mut deadline = self.next_present.unwrap_or(now);
         const LATE_REBASE_SLOTS: f64 = 3.0;
-        if self.late_rebase && !self.fractional_onnx && now > deadline + period
-            && now.duration_since(deadline).as_secs_f64() <= period_s * LATE_REBASE_SLOTS {
+        if self.late_rebase
+            && !self.fractional_onnx
+            && now > deadline + period
+            && now.duration_since(deadline).as_secs_f64() <= period_s * LATE_REBASE_SLOTS
+        {
             // v988: shift the grid (keeps every generated slot) instead of skipping.
             let late_s = now.duration_since(deadline).as_secs_f64();
             deadline = now;
@@ -4024,7 +4196,9 @@ impl FlowOutputCadence {
             if self.late_rebase_count <= 3 || self.late_rebase_count % 600 == 0 {
                 log::info!(
                     "interp-cadence-late-rebase: count={} late_ms={:.3} period_ms={:.3} action=shift-grid-keep-slots",
-                    self.late_rebase_count, late_s * 1000.0, period_s * 1000.0
+                    self.late_rebase_count,
+                    late_s * 1000.0,
+                    period_s * 1000.0
                 );
             }
         } else if now > deadline + period {
@@ -4049,24 +4223,37 @@ impl FlowOutputCadence {
             if let Some(err) = vblank_phase_error_s(deadline, period_s) {
                 let step = err.clamp(-0.0005, 0.0005);
                 let shift = Duration::from_secs_f64(step.abs());
-                deadline = if step > 0.0 { deadline.checked_sub(shift).unwrap_or(deadline) } else { deadline + shift };
+                deadline = if step > 0.0 {
+                    deadline.checked_sub(shift).unwrap_or(deadline)
+                } else {
+                    deadline + shift
+                };
                 self.vblank_align_count = self.vblank_align_count.wrapping_add(1);
                 if self.vblank_align_count <= 2 || self.vblank_align_count % 1200 == 0 {
                     log::info!(
                         "interp-vblank-align: count={} phase_err_ms={:.3} step_ms={:.3} period_ms={:.3} target_fraction={:.2} vsync=off",
-                        self.vblank_align_count, err * 1000.0, step * 1000.0, period_s * 1000.0, vblank_target_fraction()
+                        self.vblank_align_count,
+                        err * 1000.0,
+                        step * 1000.0,
+                        period_s * 1000.0,
+                        vblank_target_fraction()
                     );
                 }
             }
         }
         self.next_present = Some(deadline + period);
         self.present_period_s = period_s;
-        if self.fractional_onnx{if let Some(previous)=self.last_present_started{
-            // Recover a transient fractional miss over several small steps,
-            // rather than following a late frame with an 8-11ms catch-up burst.
-            // The underlying output grid and every generated image are retained.
-            let floor=previous+period.mul_f64(0.90);if floor>deadline{return floor;}
-        }}
+        if self.fractional_onnx {
+            if let Some(previous) = self.last_present_started {
+                // Recover a transient fractional miss over several small steps,
+                // rather than following a late frame with an 8-11ms catch-up burst.
+                // The underlying output grid and every generated image are retained.
+                let floor = previous + period.mul_f64(0.90);
+                if floor > deadline {
+                    return floor;
+                }
+            }
+        }
         deadline
     }
 
@@ -4081,13 +4268,19 @@ impl FlowOutputCadence {
         smooth: bool,
         lead_s: f64,
     ) {
-        self.fractional_submit_deadline=None;
-        if (!smooth&&!self.fractional_onnx) || vsync_on || !period_s.is_finite() || period_s <= 0.0 {
+        self.fractional_submit_deadline = None;
+        if (!smooth && !self.fractional_onnx)
+            || vsync_on
+            || !period_s.is_finite()
+            || period_s <= 0.0
+        {
             return;
         }
         let now = Instant::now();
         let deadline = self.reserve_present_deadline(now, period_s);
-        if self.fractional_onnx{self.fractional_submit_deadline=Some(deadline);}
+        if self.fractional_onnx {
+            self.fractional_submit_deadline = Some(deadline);
+        }
         let lead = Duration::from_secs_f64(lead_s.clamp(0.0, period_s * 0.90));
         let prepare_at = deadline.checked_sub(lead).unwrap_or(deadline);
         wait_until_with_pump(overlay, prepare_at);
@@ -4179,9 +4372,12 @@ fn onnx_interpolation_phases(
     _x3_60hz_mode: bool,
     cadence: &mut FlowOutputCadence,
 ) -> Vec<f32> {
-    if factor==INTERP_25_CODE{return cadence.onnx_fractional_phases(output_ratio);}
+    if factor == INTERP_25_CODE {
+        return cadence.onnx_fractional_phases(output_ratio);
+    }
     let factor = factor.clamp(2, 15);
-    cadence.fractional_onnx=false;cadence.fractional_started=false;
+    cadence.fractional_onnx = false;
+    cadence.fractional_started = false;
 
     // v761 multiplier contract: x2/x3/x4/x5 means exactly 1/2/3/4 synthetic
     // midpoints followed by the real endpoint. Provider switches and startup
@@ -4197,12 +4393,37 @@ fn onnx_interpolation_phases(
         .collect()
 }
 
-fn wait_fractional_start(cadence:&mut FlowOutputCadence,overlay:&mut OverlayWindow,source_period:f64,phase:f32)->Option<Instant>{
-    let deadline=cadence.fractional_start(Instant::now(),source_period,phase)?;wait_until_with_pump(overlay,deadline);Some(deadline)
+fn wait_fractional_start(
+    cadence: &mut FlowOutputCadence,
+    overlay: &mut OverlayWindow,
+    source_period: f64,
+    phase: f32,
+) -> Option<Instant> {
+    let deadline = cadence.fractional_start(Instant::now(), source_period, phase)?;
+    wait_until_with_pump(overlay, deadline);
+    Some(deadline)
 }
 
-fn log_fractional_grid(code:u32,seq:u64,source_period:Option<f64>,refresh:Option<f64>,ratio:f64,phases:&[f32]){
-    if code==INTERP_25_CODE&&(seq<10||seq%60==0){log::info!("fractional-interp-grid: selected=x2.5 seq={} source_period_ms={:.6} refresh_hz={:.6} output_ratio={:.9} output_period_ms={:.6} phases={:?} endpoint={} backend_capacity=3 clock=continuous",seq,source_period.unwrap_or(0.)*1000.,refresh.unwrap_or(0.),ratio,source_period.unwrap_or(0.)/ratio*1000.,phases,phases.last().is_some_and(|t|*t>=1.-1e-5));}
+fn log_fractional_grid(
+    code: u32,
+    seq: u64,
+    source_period: Option<f64>,
+    refresh: Option<f64>,
+    ratio: f64,
+    phases: &[f32],
+) {
+    if code == INTERP_25_CODE && (seq < 10 || seq % 60 == 0) {
+        log::info!(
+            "fractional-interp-grid: selected=x2.5 seq={} source_period_ms={:.6} refresh_hz={:.6} output_ratio={:.9} output_period_ms={:.6} phases={:?} endpoint={} backend_capacity=3 clock=continuous",
+            seq,
+            source_period.unwrap_or(0.) * 1000.,
+            refresh.unwrap_or(0.),
+            ratio,
+            source_period.unwrap_or(0.) / ratio * 1000.,
+            phases,
+            phases.last().is_some_and(|t| *t >= 1. - 1e-5)
+        );
+    }
 }
 
 /// Choose the synthetic DRBA slots that can actually be computed in real time
@@ -4379,8 +4600,18 @@ fn observe_rife_midpoint_cost_robust(
     midpoint_count: usize,
     source_period_s: f64,
 ) {
-    if std::env::var("CHIDESCALER_RIFE_ADMISSION_EMA").ok().as_deref() == Some("on") {
-        observe_rife_midpoint_cost(midpoint_ema_ms, perf_samples, pair_run_ms, midpoint_count, source_period_s);
+    if std::env::var("CHIDESCALER_RIFE_ADMISSION_EMA")
+        .ok()
+        .as_deref()
+        == Some("on")
+    {
+        observe_rife_midpoint_cost(
+            midpoint_ema_ms,
+            perf_samples,
+            pair_run_ms,
+            midpoint_count,
+            source_period_s,
+        );
         return;
     }
     let limit_ms = if source_period_s.is_finite() && source_period_s > 0.0 {
@@ -4388,7 +4619,11 @@ fn observe_rife_midpoint_cost_robust(
     } else {
         200.0
     };
-    if midpoint_count == 0 || !pair_run_ms.is_finite() || pair_run_ms <= 0.0 || pair_run_ms > limit_ms {
+    if midpoint_count == 0
+        || !pair_run_ms.is_finite()
+        || pair_run_ms <= 0.0
+        || pair_run_ms > limit_ms
+    {
         return;
     }
     recent.push_back(pair_run_ms / midpoint_count as f64);
@@ -4745,6 +4980,86 @@ fn source_place_below(s: &Session, above: isize) {
     }
 }
 
+fn repair_session_overlay_order(
+    s: &Session,
+    overlay_hwnd: isize,
+    gui_priority_topmost: bool,
+    gui_priority_hwnd: isize,
+    panel_visible: bool,
+    panel_hwnd: isize,
+) {
+    if win32::repair_overlay_zorder_boundary(overlay_hwnd, s.hwnd) {
+        // The boundary repair deliberately preserves external TOPMOST
+        // windows. Re-assert only Neo's established internal hierarchy
+        // afterwards so GUI/panel/cursor remain above the magnified view.
+        if gui_priority_topmost {
+            enforce_gui_priority(gui_priority_hwnd, true, panel_hwnd, overlay_hwnd);
+        } else if panel_visible && panel_hwnd != 0 && win32::is_window_valid(panel_hwnd) {
+            win32::normalize_panel_overlay_stack(panel_hwnd, overlay_hwnd);
+            crate::input::keep_cursor_sprite_on_top();
+        } else {
+            crate::input::keep_cursor_sprite_on_top();
+        }
+
+        // The selected source is intentionally a TOPMOST capture/input
+        // surface in several windowed/PIP paths, but it must remain
+        // directly below the magnified overlay after any global repair.
+        if !win32::window_is_above(overlay_hwnd, s.hwnd) {
+            source_place_below(s, overlay_hwnd);
+        }
+    }
+    repair_source_obstruction_v1008(s, overlay_hwnd);
+}
+
+/// v1008: CHIDESCALER_SOURCE_OBSTRUCTION_REPAIR=off restores v1007 behaviour.
+fn source_obstruction_repair_enabled_v1008() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !matches!(
+            std::env::var("CHIDESCALER_SOURCE_OBSTRUCTION_REPAIR")
+                .ok()
+                .as_deref(),
+            Some("off") | Some("0")
+        );
+        log::info!("source-obstruction-repair-policy: enabled={enabled}");
+        enabled
+    })
+}
+
+/// v1008: a promoted windowed/PIP source can keep WS_EX_TOPMOST while USER32
+/// physically lists it below ordinary windows (observed with a Chrome PiP
+/// below its own browser window and Explorer). Clicks on the magnified view
+/// then land on those windows instead of the source. When a foreign window
+/// overlapping the source sits between the overlay and the source, put the
+/// source back directly below the overlay (the same placement Neo already
+/// uses after a boundary repair). No-op when nothing obstructs.
+fn repair_source_obstruction_v1008(s: &Session, overlay_hwnd: isize) {
+    static REPAIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !s.source_topmost_promoted || !source_obstruction_repair_enabled_v1008() {
+        return;
+    }
+    let Some(blocker) = win32::window_obstructing_source_below_overlay(overlay_hwnd, s.hwnd) else {
+        return;
+    };
+    if !source_identity_matches(s) {
+        return;
+    }
+    let blocker_topmost = win32::is_topmost(blocker);
+    let blocker_pid = win32::window_pid(blocker);
+    win32::place_below(s.hwnd, overlay_hwnd);
+    let after = win32::window_obstructing_source_below_overlay(overlay_hwnd, s.hwnd);
+    let n = REPAIRS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 10 || n % 100 == 0 {
+        log::warn!(
+            "source-obstruction-repair: n={n} source={:#x} overlay={overlay_hwnd:#x} blocker={blocker:#x} blocker_pid={blocker_pid} blocker_topmost={blocker_topmost} source_topmost={} resolved={} remaining={:?}",
+            s.hwnd,
+            win32::is_topmost(s.hwnd),
+            after.is_none(),
+            after
+        );
+    }
+}
+
 /// v981: interpolation input buffer reuse (see Session::frame_pool).
 /// Retired frames are kept as Arc and reused only once every other owner
 /// (the worker's job, the pending pair) has released them.
@@ -4955,6 +5270,8 @@ struct InterpWorker {
     job_tx: Option<Sender<InterpJob>>,
     permit_tx: Option<Sender<InterpPermit>>,
     res_rx: Receiver<InterpResult>,
+    /// v1009: result taken by `res_ready()` and not yet consumed
+    res_peek: std::cell::RefCell<Option<InterpResult>>,
     /// identity of the OnnxStage this worker drives (rebuild on chain swap)
     stage_ptr: usize,
     // Worker readiness is independent of the previous presentation timeline.
@@ -5314,6 +5631,16 @@ impl InterpWorker {
                             }
                         }
                     }
+                    // v1016: DirectML scene gate (CPU-visible route). A cut feeds
+                    // the first picture as both inputs, as the GPU route does.
+                    let frames: Vec<&[u8]> = if job.rgba
+                        && frames.len() == 2
+                        && stage.lock().unwrap().dml_scene_cut_cpu(job.w, job.h, &frames)
+                    {
+                        vec![frames[0], frames[0]]
+                    } else {
+                        frames
+                    };
                     if job.rgba {
                         let mut st = stage.lock().unwrap();
                         let results: Result<Vec<InterpPayload>> = if job.force_sequential {
@@ -5453,6 +5780,7 @@ impl InterpWorker {
             job_tx: Some(job_tx),
             permit_tx: Some(permit_tx),
             res_rx,
+            res_peek: std::cell::RefCell::new(None),
             stage_ptr,
             neoarc_ready,
             thread: Some(thread),
@@ -5462,6 +5790,26 @@ impl InterpWorker {
 }
 
 impl InterpWorker {
+    /// v1009: one-result lookahead so the presenter can ask whether the next
+    /// cooperative result is already queued without consuming it.
+    fn res_ready(&self) -> bool {
+        let mut peek = self.res_peek.borrow_mut();
+        if peek.is_none() {
+            *peek = self.res_rx.try_recv().ok();
+        }
+        peek.is_some()
+    }
+
+    fn recv_result_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<InterpResult, std::sync::mpsc::RecvTimeoutError> {
+        if let Some(result) = self.res_peek.borrow_mut().take() {
+            return Ok(result);
+        }
+        self.res_rx.recv_timeout(timeout)
+    }
+
     fn permit_next_slot(&self, pair_id: u64) {
         if let Some(tx) = self.permit_tx.as_ref() {
             let _ = tx.send(InterpPermit { pair_id });
@@ -5555,27 +5903,63 @@ struct ReadyGpuInterpOutput {
 /// provider pair in flight.  This is the key separation between inference and
 /// presentation: the render thread may admit/capture the next real source pair
 /// while these already-computed frames are paced to the display.
-const FRACTIONAL_TAIL_IMAGES: [&str; 2] = ["__neoarc_fractional_tail_0", "__neoarc_fractional_tail_1"];
-fn fractional_tail_key(pair_id: u64) -> &'static str { FRACTIONAL_TAIL_IMAGES[(pair_id % 2) as usize] }
+const FRACTIONAL_TAIL_IMAGES: [&str; 2] =
+    ["__neoarc_fractional_tail_0", "__neoarc_fractional_tail_1"];
+fn fractional_tail_key(pair_id: u64) -> &'static str {
+    FRACTIONAL_TAIL_IMAGES[(pair_id % 2) as usize]
+}
 // v995: a parked MID (the last midpoint of a pair) owns separate storage so it
 // can wait in the present queue together with the same pair's parked endpoint.
 const FRACTIONAL_TAIL_MID_IMAGES: [[&str; 8]; 2] = [
-    ["__neoarc_fractional_tail_mid_0_0", "__neoarc_fractional_tail_mid_0_1", "__neoarc_fractional_tail_mid_0_2", "__neoarc_fractional_tail_mid_0_3", "__neoarc_fractional_tail_mid_0_4", "__neoarc_fractional_tail_mid_0_5", "__neoarc_fractional_tail_mid_0_6", "__neoarc_fractional_tail_mid_0_7"],
-    ["__neoarc_fractional_tail_mid_1_0", "__neoarc_fractional_tail_mid_1_1", "__neoarc_fractional_tail_mid_1_2", "__neoarc_fractional_tail_mid_1_3", "__neoarc_fractional_tail_mid_1_4", "__neoarc_fractional_tail_mid_1_5", "__neoarc_fractional_tail_mid_1_6", "__neoarc_fractional_tail_mid_1_7"],
+    [
+        "__neoarc_fractional_tail_mid_0_0",
+        "__neoarc_fractional_tail_mid_0_1",
+        "__neoarc_fractional_tail_mid_0_2",
+        "__neoarc_fractional_tail_mid_0_3",
+        "__neoarc_fractional_tail_mid_0_4",
+        "__neoarc_fractional_tail_mid_0_5",
+        "__neoarc_fractional_tail_mid_0_6",
+        "__neoarc_fractional_tail_mid_0_7",
+    ],
+    [
+        "__neoarc_fractional_tail_mid_1_0",
+        "__neoarc_fractional_tail_mid_1_1",
+        "__neoarc_fractional_tail_mid_1_2",
+        "__neoarc_fractional_tail_mid_1_3",
+        "__neoarc_fractional_tail_mid_1_4",
+        "__neoarc_fractional_tail_mid_1_5",
+        "__neoarc_fractional_tail_mid_1_6",
+        "__neoarc_fractional_tail_mid_1_7",
+    ],
 ];
 fn tail_key(pair_id: u64, is_real: bool, slot_index: usize) -> &'static str {
-    if is_real { fractional_tail_key(pair_id) } else { FRACTIONAL_TAIL_MID_IMAGES[(pair_id % 2) as usize][slot_index % 8] }
+    if is_real {
+        fractional_tail_key(pair_id)
+    } else {
+        FRACTIONAL_TAIL_MID_IMAGES[(pair_id % 2) as usize][slot_index % 8]
+    }
 }
 /// v995: NeoArc integer factors also park the last midpoint (then the endpoint)
 /// so the pair retires one output slot earlier and the next pair's motion pass
 /// starts sooner. CHIDESCALER_NEOARC_LAST_MID_TAIL=off restores v994.
-fn neoarc_last_mid_tail_enabled() -> bool { neoarc_tail_mids_override() != Some(0) }
+fn neoarc_last_mid_tail_enabled() -> bool {
+    neoarc_tail_mids_override() != Some(0)
+}
 /// Explicit CHIDESCALER_NEOARC_TAIL_MIDS=N (0..=8); LAST_MID_TAIL=off means 0.
 fn neoarc_tail_mids_override() -> Option<usize> {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        if std::env::var("CHIDESCALER_NEOARC_LAST_MID_TAIL").ok().as_deref() == Some("off") { return Some(0); }
-        std::env::var("CHIDESCALER_NEOARC_TAIL_MIDS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.min(8))
+        if std::env::var("CHIDESCALER_NEOARC_LAST_MID_TAIL")
+            .ok()
+            .as_deref()
+            == Some("off")
+        {
+            return Some(0);
+        }
+        std::env::var("CHIDESCALER_NEOARC_TAIL_MIDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.min(8))
     })
 }
 /// How many trailing mids of a NeoArc integer pair may be parked. Storage keys
@@ -5584,7 +5968,8 @@ fn neoarc_tail_mids_override() -> Option<usize> {
 /// Measured (B570, x10 1080p): off 198.9, 1 216.7, 3 234, 4 239.5 fps.
 fn neoarc_tail_mids_for(factor: u32) -> usize {
     neoarc_tail_mids_override().unwrap_or(if factor > 10 { 8 } else { 4 })
-}/// v959: which integer factors use the DirectML early real-endpoint tail.
+}
+/// v959: which integer factors use the DirectML early real-endpoint tail.
 /// Default x5 only; CHIDESCALER_DML_EARLY_TAIL=all enables x3-x5, =off disables.
 fn dml_early_tail_factor_ok(factor: u32) -> bool {
     // v962: every factor by default (x2, x2.5, x3 ... x12 and up). Standard
@@ -5600,25 +5985,37 @@ fn dml_early_tail_factor_ok(factor: u32) -> bool {
 }
 
 /// v992: GL frame-latency limit (one queued present). CHIDESCALER_GL_FRAME_LATENCY=1 enables (experiment).
-fn gl_frame_latency_limit()->bool{
-    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(||std::env::var("CHIDESCALER_GL_FRAME_LATENCY").ok().as_deref()==Some("1"))
+fn gl_frame_latency_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CHIDESCALER_GL_FRAME_LATENCY")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
 }
 /// v991 diagnostics: per-pair event timeline (NEO_PAIR_TRACE=1). Off by default.
-fn capture_defer_take_enabled()->bool{
-    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(||std::env::var("CHIDESCALER_CAPTURE_DEFER_TAKE").ok().as_deref()==Some("on"))
+fn capture_defer_take_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CHIDESCALER_CAPTURE_DEFER_TAKE")
+            .ok()
+            .as_deref()
+            == Some("on")
+    })
 }
-fn phase_trace_enabled()->bool{
-    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(||std::env::var("NEO_PHASE_TRACE").ok().as_deref()==Some("1"))
+fn phase_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEO_PHASE_TRACE").ok().as_deref() == Some("1"))
 }
-fn pair_trace()->bool{
-    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(||std::env::var("NEO_PAIR_TRACE").ok().as_deref()==Some("1"))
+fn pair_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEO_PAIR_TRACE").ok().as_deref() == Some("1"))
 }
-fn fractional_tail_prepare_at(deadline:Instant,period:f64)->Instant {
-    deadline.checked_sub(Duration::from_secs_f64((period*0.1).clamp(0.0,0.002))).unwrap_or(deadline)
+fn fractional_tail_prepare_at(deadline: Instant, period: f64) -> Instant {
+    deadline
+        .checked_sub(Duration::from_secs_f64((period * 0.1).clamp(0.0, 0.002)))
+        .unwrap_or(deadline)
 }
 
 struct DrbaQueuedPresent {
@@ -5801,7 +6198,8 @@ fn beam_async_onnx_stage(
         crate::render::onnx_stage::OnnxProvider::TensorRT => Some("TensorRT"),
         crate::render::onnx_stage::OnnxProvider::MigraphX
         | crate::render::onnx_stage::OnnxProvider::Cuda
-        | crate::render::onnx_stage::OnnxProvider::NeoAMD | crate::render::onnx_stage::OnnxProvider::NeoRTX => None,
+        | crate::render::onnx_stage::OnnxProvider::NeoAMD
+        | crate::render::onnx_stage::OnnxProvider::NeoRTX => None,
     })?;
     Some((stage, metric_name, provider_name))
 }
@@ -6140,7 +6538,9 @@ fn interp_pair_is_contiguous(
         .unwrap_or(0.2);
     // Rejected captures still refresh the arrival watchdog. Its short interval
     // must not turn an intentional low-rate cap into a timeline break.
-    let cap_tolerance = fps_cap.filter(|cap| *cap > 0).map_or(0.0, |cap| 2.0 / cap as f64);
+    let cap_tolerance = fps_cap
+        .filter(|cap| *cap > 0)
+        .map_or(0.0, |cap| 2.0 / cap as f64);
     pair_dt <= limit.max(cap_tolerance)
 }
 
@@ -6382,9 +6782,12 @@ fn apply_chain_update(
     // A warm TensorRT Session may be reused from StageFactory. Per-capture
     // temporal/packing state must never cross the session boundary even though
     // the expensive ORT/TensorRT execution session remains resident.
-    let retained_neoarc_interp=if !explicit_interp_hard_handoff&&errs.is_empty(){
-        s.chain.retained_neoarc_interp_for_edit(&s.chain_specs,&chain,specs)
-    }else{None};
+    let retained_neoarc_interp = if !explicit_interp_hard_handoff && errs.is_empty() {
+        s.chain
+            .retained_neoarc_interp_for_edit(&s.chain_specs, &chain, specs)
+    } else {
+        None
+    };
     chain.reset_backend_runtime_state_except_interp(retained_neoarc_interp);
     let requested = specs.iter().filter(|spec| spec.enabled).count();
     if requested > 0 && chain.stages.is_empty() {
@@ -6491,28 +6894,41 @@ fn apply_chain_update(
     let transition_snapshot = if explicit_interp_hard_handoff {
         None
     } else {
-        s.last_tex.map(|texture| {
-            match gc.snapshot_transition_rgba8(texture) {
+        s.last_tex
+            .map(|texture| match gc.snapshot_transition_rgba8(texture) {
                 Ok(owned) => {
                     snapshot_gpu = true;
                     (texture, Some(owned), None)
                 }
                 Err(error) => {
-                    log::warn!("chain-transition-snapshot-fallback: reason={error} path=cpu-readback");
-                    (texture, None, Some((texture.w(), texture.h(), gc.download_rgba8(texture))))
+                    log::warn!(
+                        "chain-transition-snapshot-fallback: reason={error} path=cpu-readback"
+                    );
+                    (
+                        texture,
+                        None,
+                        Some((texture.w(), texture.h(), gc.download_rgba8(texture))),
+                    )
                 }
-            }
-        })
+            })
     };
     let snapshot_ms = snapshot_started.elapsed().as_secs_f64() * 1000.0;
     let retire_started = Instant::now();
     if !explicit_interp_hard_handoff {
-        s.chain.prepare_gpu_transition_except_interp(gc,retained_neoarc_interp);
+        s.chain
+            .prepare_gpu_transition_except_interp(gc, retained_neoarc_interp);
         if retained_neoarc_interp.is_some() {
-            if let Some(crate::render::chain::InterpHandle::Onnx{stage,..})=chain.interp_stage(){
-                stage.lock().unwrap_or_else(|e|e.into_inner()).reset_interp_gpu_for_factor_change(gc);
+            if let Some(crate::render::chain::InterpHandle::Onnx { stage, .. }) =
+                chain.interp_stage()
+            {
+                stage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset_interp_gpu_for_factor_change(gc);
             }
-            log::info!("neoarc-chain-transition: compiled_bridge=retained input_prefix=identical workers=retired old_phases=cleared");
+            log::info!(
+                "neoarc-chain-transition: compiled_bridge=retained input_prefix=identical workers=retired old_phases=cleared"
+            );
         }
     }
     if rebuild_existing_directml_temporal && chain.has_directml_temporal_filter() {
@@ -6730,7 +7146,9 @@ fn apply_chain_update(
     }
     log::info!(
         "chain-transition-timing: construct_ms={construct_ms:.3} snapshot_ms={snapshot_ms:.3} retire_ms={retire_ms:.3} total_ms={:.3} snapshot_gpu={} explicit_handoff={} first_frame_included=false",
-        transition_started.elapsed().as_secs_f64() * 1000.0, snapshot_gpu, explicit_interp_hard_handoff
+        transition_started.elapsed().as_secs_f64() * 1000.0,
+        snapshot_gpu,
+        explicit_interp_hard_handoff
     );
 }
 
@@ -6995,9 +7413,11 @@ fn switch_onnx_backend(
     }
 
     let preserve = s.last_tex.into_iter().collect::<Vec<_>>();
-    if let Err(error)=s.frame.ensure_host(){
-        let mut state=status.lock().unwrap();state.onnx_backend_switching=false;
-        state.onnx_backend_error=Some(format!("capture recovery: {error:#}"));return false;
+    if let Err(error) = s.frame.ensure_host() {
+        let mut state = status.lock().unwrap();
+        state.onnx_backend_switching = false;
+        state.onnx_backend_error = Some(format!("capture recovery: {error:#}"));
+        return false;
     }
     let warmup_result = if !s.frame.has_pixels() || s.frame.w <= 0 || s.frame.h <= 0 {
         log::info!("onnx-backend-warmup: skipped=no-current-frame backend={backend:?}");
@@ -7030,7 +7450,10 @@ fn switch_onnx_backend(
         if result.is_ok()
             && matches!(
                 backend,
-                OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoArc | OnnxBackendPreference::DirectML
+                OnnxBackendPreference::NeoAMD
+                    | OnnxBackendPreference::NeoRTX
+                    | OnnxBackendPreference::NeoArc
+                    | OnnxBackendPreference::DirectML
             )
             && !candidate_chain.has_interp()
         {
@@ -7060,7 +7483,10 @@ fn switch_onnx_backend(
         // retire only generic warmup bridge resources, then prime the exact
         // live ingress.  This executes only at a provider switch.
         if result.is_ok()
-            && matches!(backend, OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX)
+            && matches!(
+                backend,
+                OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX
+            )
             && !candidate_chain.has_interp()
         {
             let retired = candidate_chain.rearm_neoamd_live_ingress_after_generic_warmup(gc);
@@ -7204,25 +7630,43 @@ fn switch_onnx_backend(
     }
     // Prime the actual interpolation route after the old worker and its
     // bridges have been drained. Keep the warmed candidate resources alive.
-    if backend == OnnxBackendPreference::NeoRTX && candidate_chain.has_interp()
-        && !s.frame.hdr && s.frame.has_pixels()
+    if backend == OnnxBackendPreference::NeoRTX
+        && candidate_chain.has_interp()
+        && !s.frame.hdr
+        && s.frame.has_pixels()
     {
-        let preserve=s.last_tex.into_iter().collect::<Vec<_>>();
-        let out_size=s.last_tex.map(|t|(t.w(),t.h())).unwrap_or((s.frame.w,s.frame.h));
-        if let Err(error)=s.frame.ensure_host(){
-        let mut state=status.lock().unwrap();state.onnx_backend_switching=false;
-        state.onnx_backend_error=Some(format!("capture recovery: {error:#}"));return false;
-    }
-        if let Err(error)=candidate_chain.warmup_candidate(gc,s.frame.w,s.frame.h,&s.frame.data,out_size,&preserve) {
-            candidate_chain.prepare_gpu_transition(gc);
-            let mut state=status.lock().unwrap();
-            state.onnx_backend_switching=false;
-            state.onnx_backend_error=Some(format!("{error:#}"));
-            state.onnx_backend_revision=state.onnx_backend_revision.saturating_add(1);
-            log::error!("onnx-backend-switch-rollback: post-drain NeoRTX interpolation prime failed: {error:#}");
+        let preserve = s.last_tex.into_iter().collect::<Vec<_>>();
+        let out_size = s
+            .last_tex
+            .map(|t| (t.w(), t.h()))
+            .unwrap_or((s.frame.w, s.frame.h));
+        if let Err(error) = s.frame.ensure_host() {
+            let mut state = status.lock().unwrap();
+            state.onnx_backend_switching = false;
+            state.onnx_backend_error = Some(format!("capture recovery: {error:#}"));
             return false;
         }
-        log::info!("neortx-interp-switch-boundary: old-worker=drained old-bridge=retired live-route=primed");
+        if let Err(error) = candidate_chain.warmup_candidate(
+            gc,
+            s.frame.w,
+            s.frame.h,
+            &s.frame.data,
+            out_size,
+            &preserve,
+        ) {
+            candidate_chain.prepare_gpu_transition(gc);
+            let mut state = status.lock().unwrap();
+            state.onnx_backend_switching = false;
+            state.onnx_backend_error = Some(format!("{error:#}"));
+            state.onnx_backend_revision = state.onnx_backend_revision.saturating_add(1);
+            log::error!(
+                "onnx-backend-switch-rollback: post-drain NeoRTX interpolation prime failed: {error:#}"
+            );
+            return false;
+        }
+        log::info!(
+            "neortx-interp-switch-boundary: old-worker=drained old-bridge=retired live-route=primed"
+        );
     }
     s.chain = candidate_chain;
     s.chain_specs = specs.to_vec();
@@ -7238,7 +7682,10 @@ fn switch_onnx_backend(
     // fully dropped, without changing the steady-state kernels.
     if matches!(
         backend,
-        OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoArc | OnnxBackendPreference::DirectML
+        OnnxBackendPreference::NeoAMD
+            | OnnxBackendPreference::NeoRTX
+            | OnnxBackendPreference::NeoArc
+            | OnnxBackendPreference::DirectML
     ) && !s.chain.has_interp()
     {
         // Preserve the last visible image as ordinary CPU RGBA while the target
@@ -7315,9 +7762,13 @@ fn switch_onnx_backend(
         (previous, backend),
         (
             OnnxBackendPreference::DirectML,
-            OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoArc
+            OnnxBackendPreference::NeoAMD
+                | OnnxBackendPreference::NeoRTX
+                | OnnxBackendPreference::NeoArc
         ) | (
-            OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoArc,
+            OnnxBackendPreference::NeoAMD
+                | OnnxBackendPreference::NeoRTX
+                | OnnxBackendPreference::NeoArc,
             OnnxBackendPreference::DirectML
         )
     ) && restart_wgc_epoch_for_backend_switch(s);
@@ -7539,9 +7990,17 @@ fn should_detach_directml_drba_midpoint(
 /// Release every frame waiting in the v802 one-pair DirectML DRBA presentation FIFO.
 /// Park only the final output of a fractional pair. The next provider pair
 /// may start, while the display FIFO still owns the earlier source-time slot.
-fn queue_neoarc_fractional_tail(gc: &mut GlContext, s: &mut Session, metrics: &Metrics,
-    status: &Arc<Mutex<Status>>, pending: &PendingGpuInterp,
-    source: GpuTex, is_real: bool, vsync_on: bool, mid_index: usize) -> bool {
+fn queue_neoarc_fractional_tail(
+    gc: &mut GlContext,
+    s: &mut Session,
+    metrics: &Metrics,
+    status: &Arc<Mutex<Status>>,
+    pending: &PendingGpuInterp,
+    source: GpuTex,
+    is_real: bool,
+    vsync_on: bool,
+    mid_index: usize,
+) -> bool {
     // v986: integer factors on NeoArc park the REAL endpoint the same way (the
     // v959/v962 DirectML early tail). With the endpoint waiting on its reserved
     // slot, the next pair's trunk + first head run during that wait instead of
@@ -7550,24 +8009,50 @@ fn queue_neoarc_fractional_tail(gc: &mut GlContext, s: &mut Session, metrics: &M
     // v995: the last MID of an integer pair (followed by its endpoint) may be
     // parked too; it uses the same eligibility as the endpoint tail.
     let last_mid_tail = !is_real && pending.present_real;
-    if last_mid_tail && (!neoarc_last_mid_tail_enabled() || s.flow_output_cadence.fractional_onnx) { return false; }
-    let neoarc_integer_tail = (is_real || last_mid_tail) && !s.flow_output_cadence.fractional_onnx && s.smooth_pacing
+    if last_mid_tail && (!neoarc_last_mid_tail_enabled() || s.flow_output_cadence.fractional_onnx) {
+        return false;
+    }
+    let neoarc_integer_tail = (is_real || last_mid_tail)
+        && !s.flow_output_cadence.fractional_onnx
+        && s.smooth_pacing
         && (2..=15).contains(&pending.factor)
-        && std::env::var("CHIDESCALER_NEOARC_EARLY_TAIL").ok().as_deref() != Some("off");
+        && std::env::var("CHIDESCALER_NEOARC_EARLY_TAIL")
+            .ok()
+            .as_deref()
+            != Some("off");
     // A later mid or the endpoint may join a queue that holds only this
     // pair's parked (earlier) mids.
     let queue_admits = s.drba_present_queue.is_empty()
-        || ((is_real || last_mid_tail) && s.drba_present_queue.iter().all(|queued| queued.fractional_tail && !queued.is_real
-            && queued.pair_id == pending.pair_id && queued.generation == pending.generation));
-    let eligible_arc = !pending.is_drba && !vsync_on && (s.flow_output_cadence.fractional_onnx || neoarc_integer_tail)
-        && pending.post_chain_start == 1 && pending.metric_name.contains("[NeoARC]")
-        && !s.chain.has_display_hz() && s.chain.can_prepare_interp_gpu_post(pending.post_chain_start)
+        || ((is_real || last_mid_tail)
+            && s.drba_present_queue.iter().all(|queued| {
+                queued.fractional_tail
+                    && !queued.is_real
+                    && queued.pair_id == pending.pair_id
+                    && queued.generation == pending.generation
+            }));
+    let eligible_arc = !pending.is_drba
+        && !vsync_on
+        && (s.flow_output_cadence.fractional_onnx || neoarc_integer_tail)
+        && pending.post_chain_start == 1
+        && pending.metric_name.contains("[NeoARC]")
+        && !s.chain.has_display_hz()
+        && s.chain
+            .can_prepare_interp_gpu_post(pending.post_chain_start)
         && queue_admits
-        && std::env::var("CHIDESCALER_NEOARC_FRACTIONAL_TAIL").ok().as_deref() != Some("off");
-    if last_mid_tail && !eligible_arc { return false; }
+        && std::env::var("CHIDESCALER_NEOARC_FRACTIONAL_TAIL")
+            .ok()
+            .as_deref()
+            != Some("off");
+    if last_mid_tail && !eligible_arc {
+        return false;
+    }
     if eligible_arc && neoarc_integer_tail && !s.neoarc_early_tail_logged {
         s.neoarc_early_tail_logged = true;
-        log::info!("neoarc-early-tail: active factor=x{} pair={} policy=park-real-endpoint-then-start-next-pair order=A-B,B,B-C", pending.factor, pending.pair_id);
+        log::info!(
+            "neoarc-early-tail: active factor=x{} pair={} policy=park-real-endpoint-then-start-next-pair order=A-B,B,B-C",
+            pending.factor,
+            pending.pair_id
+        );
     }
     // v959: DirectML RIFE at x5. The real endpoint needs no inference, so park
     // it on its reserved slot and retire the pair; the next pair's trunk/first
@@ -7580,35 +8065,78 @@ fn queue_neoarc_fractional_tail(gc: &mut GlContext, s: &mut Session, metrics: &M
     // pair (real endpoint, or the final mid when the endpoint is not shown) is
     // copied to a persistent texture and parked on its reserved deadline.
     let fractional = s.flow_output_cadence.fractional_onnx;
-    let eligible_dml = !eligible_arc && (is_real || fractional) && dml_early_tail_factor_ok(pending.factor)
-        && !pending.is_drba && !pending.directml_drba && !vsync_on && s.smooth_pacing
-        && (!fractional || std::env::var("CHIDESCALER_DML_EARLY_TAIL_FRACTIONAL").ok().as_deref() != Some("off"))
-        && pending.post_chain_start == 1 && pending.metric_name.contains("[DirectML]")
-        && !s.chain.has_display_hz() && s.chain.can_prepare_interp_gpu_post(pending.post_chain_start)
+    let eligible_dml = !eligible_arc
+        && (is_real || fractional)
+        && dml_early_tail_factor_ok(pending.factor)
+        && !pending.is_drba
+        && !pending.directml_drba
+        && !vsync_on
+        && s.smooth_pacing
+        && (!fractional
+            || std::env::var("CHIDESCALER_DML_EARLY_TAIL_FRACTIONAL")
+                .ok()
+                .as_deref()
+                != Some("off"))
+        && pending.post_chain_start == 1
+        && pending.metric_name.contains("[DirectML]")
+        && !s.chain.has_display_hz()
+        && s.chain
+            .can_prepare_interp_gpu_post(pending.post_chain_start)
         && s.drba_present_queue.is_empty();
-    if !eligible_arc && !eligible_dml { return false; }
+    if !eligible_arc && !eligible_dml {
+        return false;
+    }
     if eligible_dml && !s.dml_early_tail_logged {
         s.dml_early_tail_logged = true;
-        log::info!("dml-early-tail: active factor=x{} pair={} policy=park-real-endpoint-then-start-next-pair order=A-B,B,B-C", pending.factor, pending.pair_id);
+        log::info!(
+            "dml-early-tail: active factor=x{} pair={} policy=park-real-endpoint-then-start-next-pair order=A-B,B,B-C",
+            pending.factor,
+            pending.pair_id
+        );
     }
-    let index = if is_real { pending.timesteps.len() } else { mid_index.min(pending.timesteps.len().saturating_sub(1)) };
+    let index = if is_real {
+        pending.timesteps.len()
+    } else {
+        mid_index.min(pending.timesteps.len().saturating_sub(1))
+    };
     let key = tail_key(pending.pair_id, is_real, index);
-    if gc.persistent_texture_by_key(key).is_some_and(|image| s.last_tex.is_some_and(|last|last.tex==image.tex)) {
+    if gc
+        .persistent_texture_by_key(key)
+        .is_some_and(|image| s.last_tex.is_some_and(|last| last.tex == image.tex))
+    {
         return false;
     }
     // v997: a parked item keeps the original phase grid when the overload
     // controller omitted a phase before it (same rule as the normal mid path).
     if !s.flow_output_cadence.fractional_onnx && s.smooth_pacing && !vsync_on {
         let previous_slot = if is_real {
-            pending.timesteps.last().map(|t| drba_phase_slot(*t, pending.factor)).unwrap_or(0)
-        } else if index == 0 { 0 } else { drba_phase_slot(pending.timesteps[index - 1], pending.factor) };
-        let current_slot = if is_real { pending.factor as usize } else { drba_phase_slot(pending.timesteps[index], pending.factor) };
+            pending
+                .timesteps
+                .last()
+                .map(|t| drba_phase_slot(*t, pending.factor))
+                .unwrap_or(0)
+        } else if index == 0 {
+            0
+        } else {
+            drba_phase_slot(pending.timesteps[index - 1], pending.factor)
+        };
+        let current_slot = if is_real {
+            pending.factor as usize
+        } else {
+            drba_phase_slot(pending.timesteps[index], pending.factor)
+        };
         let skipped = current_slot.saturating_sub(previous_slot).max(1) - 1;
         if skipped > 0 {
-            s.flow_output_cadence.skip_present_slots(Instant::now(), pending.output_period, skipped);
+            s.flow_output_cadence.skip_present_slots(
+                Instant::now(),
+                pending.output_period,
+                skipped,
+            );
         }
     }
-    let deadline = s.flow_output_cadence.reserve_present_deadline(Instant::now(), pending.output_period);
+    let deadline = s
+        .flow_output_cadence
+        .reserve_present_deadline(Instant::now(), pending.output_period);
     s.flow_output_cadence.fractional_submit_deadline = None;
     // Deferred OUTPUT hooks can bind frame-local SAVE images or depend on
     // sampler policy. Preserve v929 evaluation order for those configurations.
@@ -7619,64 +8147,135 @@ fn queue_neoarc_fractional_tail(gc: &mut GlContext, s: &mut Session, metrics: &M
     // passes back to back here occupied the GPU exactly while the next pair's
     // motion pass had to run. Measured worse (191 vs 238 fps at x10 720p with
     // Anime4K), so it is opt-in only: CHIDESCALER_NEOARC_TAIL_POST_STAGED=on.
-    let post_possible = pending.post_chain_start < s.chain.stage_count() && retained_output_inputs
-        && std::env::var("CHIDESCALER_NEOARC_TAIL_POST_PREPARE").ok().as_deref()!=Some("off");
-    let prepare_post = post_possible && (s.drba_present_queue.is_empty() || !tail_post_staged_enabled());
+    let post_possible = pending.post_chain_start < s.chain.stage_count()
+        && retained_output_inputs
+        && std::env::var("CHIDESCALER_NEOARC_TAIL_POST_PREPARE")
+            .ok()
+            .as_deref()
+            != Some("off");
+    let prepare_post =
+        post_possible && (s.drba_present_queue.is_empty() || !tail_post_staged_enabled());
     let post_started = Instant::now();
     let prepared = if prepare_post {
-        let mut probe=|name:&str,kind:StageKind,ms:f64|metrics.probe(name,metrics_kind_label(kind),ms);
-        match s.chain.process_from_with_frame_tick(gc,source,pending.out_size,pending.post_chain_start,
-            if metrics.detailed_enabled() && pending.frame.seq%30==0 {Some(&mut probe)}else{None},true) {
-            Ok(image)=>image,
-            Err(error)=>{
-                let message=format!("NeoArc fractional tail post: {error:#}");
-                log::error!("neoarc-fractional-tail-post-failed: {message} action=hold-last-filtered-frame");
-                let mut state=status.lock().unwrap();
-                if !state.chain_errors.contains(&message){state.chain_errors.push(message);}
+        let mut probe = |name: &str, kind: StageKind, ms: f64| {
+            metrics.probe(name, metrics_kind_label(kind), ms)
+        };
+        match s.chain.process_from_with_frame_tick(
+            gc,
+            source,
+            pending.out_size,
+            pending.post_chain_start,
+            if metrics.detailed_enabled() && pending.frame.seq % 30 == 0 {
+                Some(&mut probe)
+            } else {
+                None
+            },
+            true,
+        ) {
+            Ok(image) => image,
+            Err(error) => {
+                let message = format!("NeoArc fractional tail post: {error:#}");
+                log::error!(
+                    "neoarc-fractional-tail-post-failed: {message} action=hold-last-filtered-frame"
+                );
+                let mut state = status.lock().unwrap();
+                if !state.chain_errors.contains(&message) {
+                    state.chain_errors.push(message);
+                }
                 return true;
             }
         }
-    } else {source};
-    let prep_ms=if prepare_post {post_started.elapsed().as_secs_f64()*1000.0}else{0.0};
-    let parked=if prepare_post && prepared.tex!=source.tex {
-        gc.park_transient_texture(key,prepared).or_else(|_|gc.copy_to_persistent_rgba(key,prepared))
-    }else{gc.copy_to_persistent_rgba(key,prepared)};
-    let texture=match parked {
-        Ok(image)=>image,
-        Err(error)=>{
-            let message=format!("NeoArc fractional tail storage: {error}");
-            log::error!("neoarc-fractional-tail-storage-failed: {message} action=hold-last-filtered-frame");
-            let mut state=status.lock().unwrap();
-            if !state.chain_errors.contains(&message){state.chain_errors.push(message);}
+    } else {
+        source
+    };
+    let prep_ms = if prepare_post {
+        post_started.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
+    let parked = if prepare_post && prepared.tex != source.tex {
+        gc.park_transient_texture(key, prepared)
+            .or_else(|_| gc.copy_to_persistent_rgba(key, prepared))
+    } else {
+        gc.copy_to_persistent_rgba(key, prepared)
+    };
+    let texture = match parked {
+        Ok(image) => image,
+        Err(error) => {
+            let message = format!("NeoArc fractional tail storage: {error}");
+            log::error!(
+                "neoarc-fractional-tail-storage-failed: {message} action=hold-last-filtered-frame"
+            );
+            let mut state = status.lock().unwrap();
+            if !state.chain_errors.contains(&message) {
+                state.chain_errors.push(message);
+            }
             return true;
         }
     };
     // The next input-pack fence now also closes the regular post suffix before
     // new inference starts. Rendering the final scale/OUTPUT remains at display time.
-    unsafe {gc.gl.flush();}
-    let timing = if is_real { FrameTiming::from_frame(&pending.frame, Instant::now()) }
-        else { FrameTiming::from_interpolated(&pending.frame, pending.start_source_time_100ns,
-            pending.timesteps[index], Instant::now()) };
+    unsafe {
+        gc.gl.flush();
+    }
+    let timing = if is_real {
+        FrameTiming::from_frame(&pending.frame, Instant::now())
+    } else {
+        FrameTiming::from_interpolated(
+            &pending.frame,
+            pending.start_source_time_100ns,
+            pending.timesteps[index],
+            Instant::now(),
+        )
+    };
     s.drba_present_queue.push_back(DrbaQueuedPresent {
-        fractional_tail: true, chain_already_processed: prepare_post,
-        fixed_deadline: Some(deadline), generation: pending.generation,
-        pair_id: pending.pair_id, slot_index: index,
-        slot_count: pending.timesteps.len()+usize::from(pending.present_real), factor: pending.factor,
-        tex: texture, out_size: pending.out_size, chain_start: pending.post_chain_start,
-        preprocessed_chain_ms: prep_ms, timing, frame_seq: pending.frame.seq, is_real,
-        output_period: pending.output_period, output_ratio: if s.flow_output_cadence.fractional_onnx { 2.5 } else { pending.factor.clamp(2, 15) as f64 },
+        fractional_tail: true,
+        chain_already_processed: prepare_post,
+        fixed_deadline: Some(deadline),
+        generation: pending.generation,
+        pair_id: pending.pair_id,
+        slot_index: index,
+        slot_count: pending.timesteps.len() + usize::from(pending.present_real),
+        factor: pending.factor,
+        tex: texture,
+        out_size: pending.out_size,
+        chain_start: pending.post_chain_start,
+        preprocessed_chain_ms: prep_ms,
+        timing,
+        frame_seq: pending.frame.seq,
+        is_real,
+        output_period: pending.output_period,
+        output_ratio: if s.flow_output_cadence.fractional_onnx {
+            2.5
+        } else {
+            pending.factor.clamp(2, 15) as f64
+        },
     });
     if pending.pair_id < 3 || pending.pair_id % 120 <= 1 || pair_trace() {
-        log::info!("neoarc-fractional-tail-queued: pair={} generation={} kind={} wait_ms={:.3} storage=gpu-persistent post_prepared={} post_submit_ms={:.3} next_pair=admitted frame_skip=false",
-            pending.pair_id, pending.generation, if is_real {"real"} else {"mid"},
-            deadline.saturating_duration_since(Instant::now()).as_secs_f64()*1000.0, prepare_post, prep_ms);
+        log::info!(
+            "neoarc-fractional-tail-queued: pair={} generation={} kind={} wait_ms={:.3} storage=gpu-persistent post_prepared={} post_submit_ms={:.3} next_pair=admitted frame_skip=false",
+            pending.pair_id,
+            pending.generation,
+            if is_real { "real" } else { "mid" },
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                * 1000.0,
+            prepare_post,
+            prep_ms
+        );
     }
     true
 }
 
 fn tail_post_staged_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CHIDESCALER_NEOARC_TAIL_POST_STAGED").ok().as_deref() == Some("on"))
+    *ON.get_or_init(|| {
+        std::env::var("CHIDESCALER_NEOARC_TAIL_POST_STAGED")
+            .ok()
+            .as_deref()
+            == Some("on")
+    })
 }
 
 /// v998: run the post chain for the next parked item (one slot ahead of its
@@ -7686,20 +8285,42 @@ fn prepare_next_parked_tail_post(gc: &mut GlContext, s: &mut Session, metrics: &
     if !tail_post_staged_enabled() {
         return;
     }
-    let Some(next) = s.drba_present_queue.front() else { return };
-    if !next.fractional_tail || next.chain_already_processed || next.preprocessed_chain_ms > 0.0
-        || next.generation != s.interp_generation || next.chain_start >= s.chain.stage_count()
+    let Some(next) = s.drba_present_queue.front() else {
+        return;
+    };
+    if !next.fractional_tail
+        || next.chain_already_processed
+        || next.preprocessed_chain_ms > 0.0
+        || next.generation != s.interp_generation
+        || next.chain_start >= s.chain.stage_count()
         || !s.chain.post_shaders_with_metric_labels().is_empty()
     {
         return;
     }
-    let (key, out_size, chain_start, seq) = (tail_key(next.pair_id, next.is_real, next.slot_index), next.out_size, next.chain_start, next.frame_seq);
-    let Some(raw) = gc.persistent_texture_by_key(key) else { return };
+    let (key, out_size, chain_start, seq) = (
+        tail_key(next.pair_id, next.is_real, next.slot_index),
+        next.out_size,
+        next.chain_start,
+        next.frame_seq,
+    );
+    let Some(raw) = gc.persistent_texture_by_key(key) else {
+        return;
+    };
     let started = Instant::now();
-    let mut probe = |name: &str, kind: StageKind, ms: f64| metrics.probe(name, metrics_kind_label(kind), ms);
-    let prepared = match s.chain.process_from_with_frame_tick(gc, raw, out_size, chain_start,
-        if metrics.detailed_enabled() && seq % 30 == 0 { Some(&mut probe) } else { None }, true)
-    {
+    let mut probe =
+        |name: &str, kind: StageKind, ms: f64| metrics.probe(name, metrics_kind_label(kind), ms);
+    let prepared = match s.chain.process_from_with_frame_tick(
+        gc,
+        raw,
+        out_size,
+        chain_start,
+        if metrics.detailed_enabled() && seq % 30 == 0 {
+            Some(&mut probe)
+        } else {
+            None
+        },
+        true,
+    ) {
         Ok(image) => image,
         Err(error) => {
             log::warn!("neoarc-tail-post-staged-failed: reason={error:#} action=post-at-present");
@@ -7707,11 +8328,17 @@ fn prepare_next_parked_tail_post(gc: &mut GlContext, s: &mut Session, metrics: &
         }
     };
     if prepared.tex != raw.tex {
-        if gc.park_transient_texture(key, prepared).or_else(|_| gc.copy_to_persistent_rgba(key, prepared)).is_err() {
+        if gc
+            .park_transient_texture(key, prepared)
+            .or_else(|_| gc.copy_to_persistent_rgba(key, prepared))
+            .is_err()
+        {
             return;
         }
     }
-    unsafe { gc.gl.flush(); }
+    unsafe {
+        gc.gl.flush();
+    }
     if let Some(front) = s.drba_present_queue.front_mut() {
         front.chain_already_processed = true;
         front.preprocessed_chain_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -7725,7 +8352,11 @@ fn prepare_next_parked_tail_post(gc: &mut GlContext, s: &mut Session, metrics: &
 /// tails the immediate frame supersedes, so an overloaded run skips B like an
 /// ordinary dropped frame and chronology stays forward-only.
 fn retire_tails_superseded_by(gc: &mut GlContext, s: &mut Session, seq: u64, reason: &str) {
-    if !s.drba_present_queue.iter().any(|queued| queued.fractional_tail && queued.frame_seq <= seq) {
+    if !s
+        .drba_present_queue
+        .iter()
+        .any(|queued| queued.fractional_tail && queued.frame_seq <= seq)
+    {
         return;
     }
     static LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7736,11 +8367,20 @@ fn retire_tails_superseded_by(gc: &mut GlContext, s: &mut Session, seq: u64, rea
             if n < 8 || n % 240 == 0 {
                 log::info!(
                     "interp-tail-superseded: pair={} generation={} tail_seq={} kind={} newer_seq={} reason={} action=retire-before-immediate-present count={}",
-                    queued.pair_id, queued.generation, queued.frame_seq,
-                    if queued.is_real { "real" } else { "mid" }, seq, reason, n + 1
+                    queued.pair_id,
+                    queued.generation,
+                    queued.frame_seq,
+                    if queued.is_real { "real" } else { "mid" },
+                    seq,
+                    reason,
+                    n + 1
                 );
             }
-            gc.remove_persistent_texture(tail_key(queued.pair_id, queued.is_real, queued.slot_index));
+            gc.remove_persistent_texture(tail_key(
+                queued.pair_id,
+                queued.is_real,
+                queued.slot_index,
+            ));
         } else {
             kept.push_back(queued);
         }
@@ -7756,8 +8396,14 @@ fn retire_tails_superseded_by(gc: &mut GlContext, s: &mut Session, seq: u64, rea
 fn recycle_drba_present_queue(gc: &mut GlContext, s: &mut Session) {
     while let Some(queued) = s.drba_present_queue.pop_front() {
         if queued.fractional_tail {
-            gc.remove_persistent_texture(tail_key(queued.pair_id, queued.is_real, queued.slot_index));
-        } else { gc.recycle(queued.tex); }
+            gc.remove_persistent_texture(tail_key(
+                queued.pair_id,
+                queued.is_real,
+                queued.slot_index,
+            ));
+        } else {
+            gc.recycle(queued.tex);
+        }
     }
     s.drba_present_deadline = None;
 }
@@ -7784,7 +8430,12 @@ fn drba_present_keep_textures(s: &Session) -> Vec<GpuTex> {
     }
     if let Some(pack) = s.gpu_interp_pack_pending.as_ref() {
         keep.push(pack.pending.real_tex);
-        keep.extend(pack.pending.output_slots.iter().filter_map(|slot| slot.texture));
+        keep.extend(
+            pack.pending
+                .output_slots
+                .iter()
+                .filter_map(|slot| slot.texture),
+        );
         keep.extend(pack.pending.history_keep.iter().copied());
         keep.extend(
             pack.pending
@@ -7865,9 +8516,9 @@ fn finalize_directml_drba_pair_for_present(
             })?;
         let now = Instant::now();
         s.drba_present_queue.push_back(DrbaQueuedPresent {
-        fractional_tail: false,
-        chain_already_processed: false,
-        fixed_deadline: None,
+            fractional_tail: false,
+            chain_already_processed: false,
+            fixed_deadline: None,
             generation: pending.generation,
             pair_id: pending.pair_id,
             slot_index: pending.timesteps.len(),
@@ -7897,7 +8548,9 @@ fn finalize_directml_drba_pair_for_present(
 }
 
 fn directml_drba_pipeline_busy(s: &Session) -> bool {
-    s.drba_present_queue.iter().any(|queued| !queued.fractional_tail)
+    s.drba_present_queue
+        .iter()
+        .any(|queued| !queued.fractional_tail)
         || s.gpu_interp_pending
             .as_ref()
             .is_some_and(|pending| pending.directml_drba)
@@ -7949,8 +8602,15 @@ fn service_directml_drba_present_queue(
                 stale.slot_index + 1,
                 stale.slot_count
             );
-            if stale.fractional_tail { gc.remove_persistent_texture(tail_key(stale.pair_id, stale.is_real, stale.slot_index)); }
-            else { gc.recycle(stale.tex); }
+            if stale.fractional_tail {
+                gc.remove_persistent_texture(tail_key(
+                    stale.pair_id,
+                    stale.is_real,
+                    stale.slot_index,
+                ));
+            } else {
+                gc.recycle(stale.tex);
+            }
         }
     }
     let Some(front) = s.drba_present_queue.front() else {
@@ -7966,8 +8626,14 @@ fn service_directml_drba_present_queue(
     let period = Duration::from_secs_f64(output_period);
     let now = Instant::now();
     if let Some(deadline) = front.fixed_deadline.or(s.drba_present_deadline) {
-        let prepare_at=if front.fractional_tail {fractional_tail_prepare_at(deadline,output_period)}else{deadline};
-        if now < prepare_at { return false; }
+        let prepare_at = if front.fractional_tail {
+            fractional_tail_prepare_at(deadline, output_period)
+        } else {
+            deadline
+        };
+        if now < prepare_at {
+            return false;
+        }
     }
 
     let mut queued = s
@@ -7975,8 +8641,15 @@ fn service_directml_drba_present_queue(
         .pop_front()
         .expect("DRBA presentation queue front");
     if queued.fractional_tail {
-        let Some(owned) = gc.persistent_texture_by_key(tail_key(queued.pair_id, queued.is_real, queued.slot_index)) else {
-            log::warn!("neoarc-fractional-tail-cancel: pair={} reason=storage-retired", queued.pair_id);
+        let Some(owned) = gc.persistent_texture_by_key(tail_key(
+            queued.pair_id,
+            queued.is_real,
+            queued.slot_index,
+        )) else {
+            log::warn!(
+                "neoarc-fractional-tail-cancel: pair={} reason=storage-retired",
+                queued.pair_id
+            );
             return false;
         };
         queued.tex = owned;
@@ -8037,15 +8710,32 @@ fn service_directml_drba_present_queue(
     if queued.fractional_tail {
         s.drba_present_deadline = None;
         if s.smooth_pacing {
-            s.flow_output_cadence.observe_blocking_present(s.last_present_started, s.last_present,
-                output_period, s.last_present_block_ms / 1000.0);
+            s.flow_output_cadence.observe_blocking_present(
+                s.last_present_started,
+                s.last_present,
+                output_period,
+                s.last_present_block_ms / 1000.0,
+            );
         }
         if queued.pair_id < 3 || queued.pair_id % 120 <= 1 || pair_trace() {
-            log::info!("neoarc-fractional-tail-present: pair={} generation={} seq={} kind={} next_pair_inflight={} late_ms={:.3} post_compute_ms={:.3} present_call_ms={:.3} order=previous-tail-before-next-mid cpu_pixel_bytes=0",
-                queued.pair_id, queued.generation, queued.frame_seq, if queued.is_real {"real"} else {"mid"},
+            log::info!(
+                "neoarc-fractional-tail-present: pair={} generation={} seq={} kind={} next_pair_inflight={} late_ms={:.3} post_compute_ms={:.3} present_call_ms={:.3} order=previous-tail-before-next-mid cpu_pixel_bytes=0",
+                queued.pair_id,
+                queued.generation,
+                queued.frame_seq,
+                if queued.is_real { "real" } else { "mid" },
                 s.gpu_interp_pending.is_some() || s.gpu_interp_pack_pending.is_some(),
-                queued.fixed_deadline.map(|d|s.last_present_started.saturating_duration_since(d).as_secs_f64()*1000.0).unwrap_or(0.0),
-                s.last_compute_ms, s.last_present_call_ms);
+                queued
+                    .fixed_deadline
+                    .map(|d| s
+                        .last_present_started
+                        .saturating_duration_since(d)
+                        .as_secs_f64()
+                        * 1000.0)
+                    .unwrap_or(0.0),
+                s.last_compute_ms,
+                s.last_present_call_ms
+            );
         }
         prepare_next_parked_tail_post(gc, s, metrics);
         return true;
@@ -8096,9 +8786,12 @@ fn drain_gpu_interp_stream(
 ) -> bool {
     // The previous real endpoint owns the next output deadline. The new pair
     // may infer, but no newer midpoint can overtake that endpoint.
-    if s.drba_present_queue.front().is_some_and(|queued| queued.fractional_tail
-        && s.gpu_interp_pending.as_ref().is_none_or(|pending|
-            pending.generation != queued.generation || pending.pair_id != queued.pair_id)) {
+    if s.drba_present_queue.front().is_some_and(|queued| {
+        queued.fractional_tail
+            && s.gpu_interp_pending.as_ref().is_none_or(|pending| {
+                pending.generation != queued.generation || pending.pair_id != queued.pair_id
+            })
+    }) {
         return false;
     }
     let mut completed = s.gpu_interp_result_stash.drain(..).collect::<Vec<_>>();
@@ -8523,13 +9216,20 @@ fn drain_gpu_interp_stream(
             let mid_chain_start = ready.chain_start;
             let preprocessed_chain_ms = ready.preprocessed_chain_ms;
             let tail_from = if pending.present_real {
-                pending.timesteps.len().saturating_sub(neoarc_tail_mids_for(pending.factor).max(1))
+                pending
+                    .timesteps
+                    .len()
+                    .saturating_sub(neoarc_tail_mids_for(pending.factor).max(1))
             } else {
                 pending.timesteps.len().saturating_sub(1)
             };
             if index >= tail_from
-                && preprocessed_chain_ms == 0.0 && mid_chain_start == pending.post_chain_start
-                && queue_neoarc_fractional_tail(gc, s, metrics, status, &pending, mid, false, vsync_on, index) {
+                && preprocessed_chain_ms == 0.0
+                && mid_chain_start == pending.post_chain_start
+                && queue_neoarc_fractional_tail(
+                    gc, s, metrics, status, &pending, mid, false, vsync_on, index,
+                )
+            {
                 pending.next_output_index += 1;
                 // v995: a parked mid that is not the last one releases the
                 // next slot itself (its normal present path would have).
@@ -8549,8 +9249,12 @@ fn drain_gpu_interp_stream(
             // v788 released only after the GL post submit, but the pacing wait
             // occurs before that submit; at 1080p this serialized ~32 ms of
             // inference with ~42 ms of display pacing and starved the WGC queue.
-            let provider_released_before_pacing = (pending.directml_drba || intel_interp_outputs_are_independent(&pending.output_slots))
-                && std::env::var("CHIDESCALER_INTEL_INTERP_EARLY_PERMIT").ok().as_deref()!=Some("off")
+            let provider_released_before_pacing = (pending.directml_drba
+                || intel_interp_outputs_are_independent(&pending.output_slots))
+                && std::env::var("CHIDESCALER_INTEL_INTERP_EARLY_PERMIT")
+                    .ok()
+                    .as_deref()
+                    != Some("off")
                 && pending.cooperative_slots
                 && pending.permit_next_after_post_submit
                 && index + 1 < pending.timesteps.len()
@@ -8569,7 +9273,12 @@ fn drain_gpu_interp_stream(
                     }
                 }
             }
-            wait_fractional_start(&mut s.flow_output_cadence,overlay,pending.source_period,pending.timesteps[index]);
+            wait_fractional_start(
+                &mut s.flow_output_cadence,
+                overlay,
+                pending.source_period,
+                pending.timesteps[index],
+            );
             let lead_s = gpu_interp_present_lead_s(
                 s.last_compute_ms,
                 s.last_present_block_ms,
@@ -8631,19 +9340,84 @@ fn drain_gpu_interp_stream(
                     );
                 }
                 if intel_interp_outputs_are_independent(&pending.output_slots)
-                    &&s.chain.can_prepare_interp_gpu_post(pending.post_chain_start)
-                    &&std::env::var("CHIDESCALER_INTEL_INTERP_EARLY_POST").ok().as_deref()!=Some("off")
-                    &&!vsync_on&&(s.smooth_pacing||s.flow_output_cadence.fractional_onnx){
-                    let reserve_now=Instant::now();
-                    let deadline=s.flow_output_cadence.reserve_present_deadline(reserve_now,pending.output_period);
-                    if pair_trace(){
-                        let slack=if deadline>=reserve_now{deadline.duration_since(reserve_now).as_secs_f64()}else{-reserve_now.duration_since(deadline).as_secs_f64()};
-                        log::info!("pair-trace: ev=mid-reserve pair={} idx={} slack_ms={:.3} since_submit_ms={:.3}",pending.pair_id,index,slack*1000.0,reserve_now.saturating_duration_since(pending.submitted_at).as_secs_f64()*1000.0);
+                    && s.chain
+                        .can_prepare_interp_gpu_post(pending.post_chain_start)
+                    && std::env::var("CHIDESCALER_INTEL_INTERP_EARLY_POST")
+                        .ok()
+                        .as_deref()
+                        != Some("off")
+                    && !vsync_on
+                    && (s.smooth_pacing || s.flow_output_cadence.fractional_onnx)
+                {
+                    let reserve_now = Instant::now();
+                    let deadline = s
+                        .flow_output_cadence
+                        .reserve_present_deadline(reserve_now, pending.output_period);
+                    if pair_trace() {
+                        let slack = if deadline >= reserve_now {
+                            deadline.duration_since(reserve_now).as_secs_f64()
+                        } else {
+                            -reserve_now.duration_since(deadline).as_secs_f64()
+                        };
+                        log::info!(
+                            "pair-trace: ev=mid-reserve pair={} idx={} slack_ms={:.3} since_submit_ms={:.3}",
+                            pending.pair_id,
+                            index,
+                            slack * 1000.0,
+                            reserve_now
+                                .saturating_duration_since(pending.submitted_at)
+                                .as_secs_f64()
+                                * 1000.0
+                        );
                     }
-                    s.flow_output_cadence.fractional_submit_deadline=None;s.paced_present_deadline=Some(deadline);s.intel_early_present_prepare=if (pending.post_chain_start<s.chain.stage_count()||!s.chain.post_shaders_with_metric_labels().is_empty())&&std::env::var("CHIDESCALER_INTEL_INTERP_POST_READY").ok().as_deref()==Some("on"){2}else if pending.factor==3&&pending.post_chain_start<s.chain.stage_count()&&pending.output_slots.iter().all(|slot|slot.key>>63!=0)&&std::env::var("CHIDESCALER_DML_INTERP_POST_PRIORITY").ok().as_deref()!=Some("off"){2}else if pending.post_chain_start<s.chain.stage_count()||!s.chain.post_shaders_with_metric_labels().is_empty(){3}else{1};
-                    if pending.pair_id<3||pending.pair_id%120==0{log::info!("interp-early-post: pair={} generation={} slot={}/{} stages={} scope=full-GL-Slang-including-OUTPUT-before-submit-wait post_priority={} frame_tick=once host_image_bytes=0",pending.pair_id,pending.generation,index+1,pending.timesteps.len(),s.chain.stage_count().saturating_sub(pending.post_chain_start),s.intel_early_present_prepare);}
-                }else{
-                    s.flow_output_cadence.wait_for_present_with_lead(overlay,pending.output_period,vsync_on,s.smooth_pacing,lead_s);
+                    s.flow_output_cadence.fractional_submit_deadline = None;
+                    s.paced_present_deadline = Some(deadline);
+                    s.intel_early_present_prepare = if (pending.post_chain_start
+                        < s.chain.stage_count()
+                        || !s.chain.post_shaders_with_metric_labels().is_empty())
+                        && std::env::var("CHIDESCALER_INTEL_INTERP_POST_READY")
+                            .ok()
+                            .as_deref()
+                            == Some("on")
+                    {
+                        2
+                    } else if pending.factor == 3
+                        && pending.post_chain_start < s.chain.stage_count()
+                        && pending.output_slots.iter().all(|slot| slot.key >> 63 != 0)
+                        && std::env::var("CHIDESCALER_DML_INTERP_POST_PRIORITY")
+                            .ok()
+                            .as_deref()
+                            != Some("off")
+                    {
+                        2
+                    } else if pending.post_chain_start < s.chain.stage_count()
+                        || !s.chain.post_shaders_with_metric_labels().is_empty()
+                    {
+                        3
+                    } else {
+                        1
+                    };
+                    if pending.pair_id < 3 || pending.pair_id % 120 == 0 {
+                        log::info!(
+                            "interp-early-post: pair={} generation={} slot={}/{} stages={} scope=full-GL-Slang-including-OUTPUT-before-submit-wait post_priority={} frame_tick=once host_image_bytes=0",
+                            pending.pair_id,
+                            pending.generation,
+                            index + 1,
+                            pending.timesteps.len(),
+                            s.chain
+                                .stage_count()
+                                .saturating_sub(pending.post_chain_start),
+                            s.intel_early_present_prepare
+                        );
+                    }
+                } else {
+                    s.flow_output_cadence.wait_for_present_with_lead(
+                        overlay,
+                        pending.output_period,
+                        vsync_on,
+                        s.smooth_pacing,
+                        lead_s,
+                    );
                 }
             }
 
@@ -8931,7 +9705,10 @@ fn drain_gpu_interp_stream(
         // fewer midpoints look more expensive per midpoint and the controller
         // kept shedding. Spread the cost over every requested midpoint instead.
         let midpoints = if crate::render::onnx_stage::last_prepared_pair_uses_rife_split() {
-            pending.timesteps.len().max(pending.factor.saturating_sub(1) as usize)
+            pending
+                .timesteps
+                .len()
+                .max(pending.factor.saturating_sub(1) as usize)
         } else {
             pending.timesteps.len()
         };
@@ -8997,14 +9774,38 @@ fn drain_gpu_interp_stream(
             raw_lead_ms
         );
         if pending.metric_name.contains("NeoARC") {
-            log::info!("neoarc-gpu-transfer-audit: pair={} capture_storage={} interpolation_input=GL interpolation_output=GL host_mid_bytes=0 post_stages={} presented_mids={} requested_mids={} scope=steady-pair verify_post_stage_fallback_logs=true",
-                pending.pair_id,if pending.frame.gpu.is_some(){"D3D11"}else{"host"},
-                s.chain.stage_count().saturating_sub(pending.post_chain_start),pending.presented_mid_count,pending.timesteps.len());
+            log::info!(
+                "neoarc-gpu-transfer-audit: pair={} capture_storage={} interpolation_input=GL interpolation_output=GL host_mid_bytes=0 post_stages={} presented_mids={} requested_mids={} scope=steady-pair verify_post_stage_fallback_logs=true",
+                pending.pair_id,
+                if pending.frame.gpu.is_some() {
+                    "D3D11"
+                } else {
+                    "host"
+                },
+                s.chain
+                    .stage_count()
+                    .saturating_sub(pending.post_chain_start),
+                pending.presented_mid_count,
+                pending.timesteps.len()
+            );
         }
-        if pending.output_slots.iter().any(|slot|slot.key>>63!=0){
-            log::info!("directml-gpu-transfer-audit: pair={} capture_storage={} interpolation_input=D3D11-WGL-D3D12 interpolation_output=D3D12-D3D11-WGL host_input_bytes=0 host_mid_bytes=0 post_stages={} presented_mids={} requested_mids={} real_endpoint={} scope=steady-pair verify_post_stage_fallback_logs=true",pending.pair_id,if pending.frame.gpu.is_some(){"D3D11"}else{"host"},s.chain.stage_count().saturating_sub(pending.post_chain_start),pending.presented_mid_count,pending.timesteps.len(),pending.present_real);
+        if pending.output_slots.iter().any(|slot| slot.key >> 63 != 0) {
+            log::info!(
+                "directml-gpu-transfer-audit: pair={} capture_storage={} interpolation_input=D3D11-WGL-D3D12 interpolation_output=D3D12-D3D11-WGL host_input_bytes=0 host_mid_bytes=0 post_stages={} presented_mids={} requested_mids={} real_endpoint={} scope=steady-pair verify_post_stage_fallback_logs=true",
+                pending.pair_id,
+                if pending.frame.gpu.is_some() {
+                    "D3D11"
+                } else {
+                    "host"
+                },
+                s.chain
+                    .stage_count()
+                    .saturating_sub(pending.post_chain_start),
+                pending.presented_mid_count,
+                pending.timesteps.len(),
+                pending.present_real
+            );
         }
-
     }
 
     if metrics.detailed_enabled() {
@@ -9012,8 +9813,18 @@ fn drain_gpu_interp_stream(
     }
 
     let endpoint_started_diag = Instant::now();
-    let queued_endpoint = pending.present_real && queue_neoarc_fractional_tail(gc, s, metrics, status, &pending,
-        pending.real_tex, true, vsync_on, 0);
+    let queued_endpoint = pending.present_real
+        && queue_neoarc_fractional_tail(
+            gc,
+            s,
+            metrics,
+            status,
+            &pending,
+            pending.real_tex,
+            true,
+            vsync_on,
+            0,
+        );
     if pending.present_real && !queued_endpoint {
         let lead_s = gpu_interp_present_lead_s(
             s.last_compute_ms,
@@ -9054,12 +9865,54 @@ fn drain_gpu_interp_stream(
                 }
             }
             if intel_interp_outputs_are_independent(&pending.output_slots)
-                &&s.chain.can_prepare_interp_gpu_post(pending.post_chain_start)
-                &&std::env::var("CHIDESCALER_INTEL_INTERP_EARLY_POST").ok().as_deref()!=Some("off")
-                &&!vsync_on&&(s.smooth_pacing||s.flow_output_cadence.fractional_onnx){
-                let deadline=s.flow_output_cadence.reserve_present_deadline(Instant::now(),pending.output_period);
-                s.flow_output_cadence.fractional_submit_deadline=None;s.paced_present_deadline=Some(deadline);s.intel_early_present_prepare=if (pending.post_chain_start<s.chain.stage_count()||!s.chain.post_shaders_with_metric_labels().is_empty())&&std::env::var("CHIDESCALER_INTEL_INTERP_POST_READY").ok().as_deref()==Some("on"){2}else if pending.factor==3&&pending.post_chain_start<s.chain.stage_count()&&pending.output_slots.iter().all(|slot|slot.key>>63!=0)&&std::env::var("CHIDESCALER_DML_INTERP_POST_PRIORITY").ok().as_deref()!=Some("off"){2}else if pending.post_chain_start<s.chain.stage_count()||!s.chain.post_shaders_with_metric_labels().is_empty(){3}else{1};
-            }else{s.flow_output_cadence.wait_for_present_with_lead(overlay,pending.output_period,vsync_on,s.smooth_pacing,lead_s);}
+                && s.chain
+                    .can_prepare_interp_gpu_post(pending.post_chain_start)
+                && std::env::var("CHIDESCALER_INTEL_INTERP_EARLY_POST")
+                    .ok()
+                    .as_deref()
+                    != Some("off")
+                && !vsync_on
+                && (s.smooth_pacing || s.flow_output_cadence.fractional_onnx)
+            {
+                let deadline = s
+                    .flow_output_cadence
+                    .reserve_present_deadline(Instant::now(), pending.output_period);
+                s.flow_output_cadence.fractional_submit_deadline = None;
+                s.paced_present_deadline = Some(deadline);
+                s.intel_early_present_prepare = if (pending.post_chain_start
+                    < s.chain.stage_count()
+                    || !s.chain.post_shaders_with_metric_labels().is_empty())
+                    && std::env::var("CHIDESCALER_INTEL_INTERP_POST_READY")
+                        .ok()
+                        .as_deref()
+                        == Some("on")
+                {
+                    2
+                } else if pending.factor == 3
+                    && pending.post_chain_start < s.chain.stage_count()
+                    && pending.output_slots.iter().all(|slot| slot.key >> 63 != 0)
+                    && std::env::var("CHIDESCALER_DML_INTERP_POST_PRIORITY")
+                        .ok()
+                        .as_deref()
+                        != Some("off")
+                {
+                    2
+                } else if pending.post_chain_start < s.chain.stage_count()
+                    || !s.chain.post_shaders_with_metric_labels().is_empty()
+                {
+                    3
+                } else {
+                    1
+                };
+            } else {
+                s.flow_output_cadence.wait_for_present_with_lead(
+                    overlay,
+                    pending.output_period,
+                    vsync_on,
+                    s.smooth_pacing,
+                    lead_s,
+                );
+            }
         }
         let now = Instant::now();
         let delivered = s.source.delivered();
@@ -9131,16 +9984,52 @@ fn drain_gpu_interp_stream(
 
     let retired_diag = Instant::now();
     s.gpu_interp_last_retired_diag = Some((pending.generation, pending.pair_id, retired_diag));
-    if !queued_endpoint && !s.drba_present_queue.iter().any(|q|q.generation==pending.generation&&q.pair_id==pending.pair_id)
-        && crate::logging::diagnostics_enabled() && (pending.pair_id < 3 || pending.pair_id % 120 <= 1) {
-        log::info!("interp-gpu-pair-retired: pair={} generation={} backend={} generated={} presented_mids={} real_endpoint={} source_budget_ms={:.3} infer_ms={:.3} endpoint_phase_ms={:.3} total_pair_ms={:.3} endpoint_compute_ms={:.3} endpoint_pacer_wait_ms={:.3} endpoint_present_call_ms={:.3} scope=worker-submit-through-final-endpoint-present capture_prefix_excluded=true physical_scanout_measured=false",
-            pending.pair_id, pending.generation, pending.metric_name, pending.timesteps.len(), pending.presented_mid_count,
-            pending.present_real, pending.source_period*1000.0, pending.run_ms_total,
-            if pending.present_real { retired_diag.duration_since(endpoint_started_diag).as_secs_f64()*1000.0 } else { 0.0 },
-            retired_diag.saturating_duration_since(pending.submitted_at).as_secs_f64()*1000.0,
-            if pending.present_real { s.last_compute_ms } else { 0.0 },
-            if pending.present_real { s.last_pacer_wait_ms } else { 0.0 },
-            if pending.present_real { s.last_present_call_ms } else { 0.0 });
+    if !queued_endpoint
+        && !s
+            .drba_present_queue
+            .iter()
+            .any(|q| q.generation == pending.generation && q.pair_id == pending.pair_id)
+        && crate::logging::diagnostics_enabled()
+        && (pending.pair_id < 3 || pending.pair_id % 120 <= 1)
+    {
+        log::info!(
+            "interp-gpu-pair-retired: pair={} generation={} backend={} generated={} presented_mids={} real_endpoint={} source_budget_ms={:.3} infer_ms={:.3} endpoint_phase_ms={:.3} total_pair_ms={:.3} endpoint_compute_ms={:.3} endpoint_pacer_wait_ms={:.3} endpoint_present_call_ms={:.3} scope=worker-submit-through-final-endpoint-present capture_prefix_excluded=true physical_scanout_measured=false",
+            pending.pair_id,
+            pending.generation,
+            pending.metric_name,
+            pending.timesteps.len(),
+            pending.presented_mid_count,
+            pending.present_real,
+            pending.source_period * 1000.0,
+            pending.run_ms_total,
+            if pending.present_real {
+                retired_diag
+                    .duration_since(endpoint_started_diag)
+                    .as_secs_f64()
+                    * 1000.0
+            } else {
+                0.0
+            },
+            retired_diag
+                .saturating_duration_since(pending.submitted_at)
+                .as_secs_f64()
+                * 1000.0,
+            if pending.present_real {
+                s.last_compute_ms
+            } else {
+                0.0
+            },
+            if pending.present_real {
+                s.last_pacer_wait_ms
+            } else {
+                0.0
+            },
+            if pending.present_real {
+                s.last_present_call_ms
+            } else {
+                0.0
+            }
+        );
     }
     if crate::logging::diagnostics_enabled() {
         let residency = crate::render::onnx_stage::interp_residency_snapshot();
@@ -9416,7 +10305,7 @@ impl DragFollower {
                                         let pny = py.saturating_add(
                                             actual_overlay.1 - overlay_start.1,
                                         );
-                                        win32::set_window_rect(panel_hwnd, pnx, pny, pw, ph);
+                                        win32::set_panel_rect_with_anchor(panel_hwnd, pnx, pny, pw, ph);
                                     }
                                 }
                                 Some(actual_overlay)
@@ -9984,8 +10873,7 @@ fn engine_main(
                         input.set_transition_suspended(false);
                         input.release();
                         stop_session(&mut session, &mut overlay, &mut gc, &status);
-                        let kept =
-                            factory.retain_optional_backend_sessions_for_capture_restart();
+                        let kept = factory.retain_optional_backend_sessions_for_capture_restart();
                         log::info!(
                             "onnx-session-stop-cache: action=retain-last-chain-then-lru kept={} limit={} bridge_resources=retired source=wake-for-stop",
                             kept,
@@ -10286,7 +11174,7 @@ fn engine_main(
                                 s.src_was_topmost || s.source_monitor_fullscreen,
                             ));
                             g.onnx_neoamd_stages = usage.neoamd;
-        g.onnx_neortx_stages = usage.neortx;
+                            g.onnx_neortx_stages = usage.neortx;
                             g.onnx_tensorrt_stages = usage.tensorrt;
                             g.onnx_cuda_stages = usage.cuda;
                             g.onnx_directml_fallbacks = usage.directml_fallback;
@@ -11006,7 +11894,8 @@ fn engine_main(
                         let mut state = status
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let deadline_cancelled = state.glsl_overload_auto_stop_deadline.take().is_some();
+                        let deadline_cancelled =
+                            state.glsl_overload_auto_stop_deadline.take().is_some();
                         let notice_cleared = state.glsl_overload_notice_latched;
                         state.glsl_overload_notice_latched = false;
                         if deadline_cancelled || notice_cleared {
@@ -11863,26 +12752,14 @@ fn engine_main(
         // overlay, so normal presentation does not churn SetWindowPos.
         if last_overlay_boundary_check.elapsed() >= Duration::from_millis(200) {
             let overlay_hwnd = overlay.hwnd().0 as isize;
-            if win32::repair_overlay_zorder_boundary(overlay_hwnd, s.hwnd) {
-                // The boundary repair deliberately preserves external TOPMOST
-                // windows. Re-assert only Neo's established internal hierarchy
-                // afterwards so GUI/panel/cursor remain above the magnified view.
-                if gui_priority_topmost {
-                    enforce_gui_priority(gui_priority_hwnd, true, panel_hwnd, overlay_hwnd);
-                } else if panel_visible && panel_hwnd != 0 && win32::is_window_valid(panel_hwnd) {
-                    win32::normalize_panel_overlay_stack(panel_hwnd, overlay_hwnd);
-                    crate::input::keep_cursor_sprite_on_top();
-                } else {
-                    crate::input::keep_cursor_sprite_on_top();
-                }
-
-                // The selected source is intentionally a TOPMOST capture/input
-                // surface in several windowed/PIP paths, but it must remain
-                // directly below the magnified overlay after any global repair.
-                if !win32::window_is_above(overlay_hwnd, s.hwnd) {
-                    source_place_below(s, overlay_hwnd);
-                }
-            }
+            repair_session_overlay_order(
+                s,
+                overlay_hwnd,
+                gui_priority_topmost,
+                gui_priority_hwnd,
+                panel_visible,
+                panel_hwnd,
+            );
             last_overlay_boundary_check = Instant::now();
         }
         let rect = overlay.current_rect();
@@ -11928,7 +12805,7 @@ fn engine_main(
             let current_panel_rect = win32::window_rect(panel_hwnd);
             let panel_moved = current_panel_rect != Some(target_panel_rect);
             let panel_rect = if panel_moved {
-                win32::set_window_rect(panel_hwnd, px, py, pw, ph);
+                win32::set_panel_rect_with_anchor(panel_hwnd, px, py, pw, ph);
                 target_panel_rect
             } else {
                 current_panel_rect.unwrap_or(target_panel_rect)
@@ -12045,7 +12922,7 @@ fn engine_main(
         // point sampling and the real handoff could race, pulling the cursor
         // away from a source scrollbar after the virtual pointer had moved.
         let overlay_hwnd = overlay.hwnd().0 as isize;
-        let external_above_overlay =
+        let mut external_above_overlay =
             win32::external_window_rects_above_overlay(overlay_hwnd, s.hwnd);
 
         // Safety fallback for windowed sources: the magnified pointer and the
@@ -12099,12 +12976,36 @@ fn engine_main(
                 let frame_hint = source_input_frame_hint(s);
                 session_source_input_reference_rect(s, frame_hint).and_then(|(src_raw, _, _)| {
                     let src = crop_source_rect(src_raw, s.capture_crop);
-                    external_above_overlay
-                        .iter()
-                        .find_map(|&(x, y, w, h, hwnd)| {
-                            rect_intersection(src, (x, y, w, h))
-                                .map(|intersection| (s.hwnd, src, hwnd, (x, y, w, h), intersection))
-                        })
+                    let source_hwnd = s.hwnd;
+                    let intersection = |&(x, y, w, h, hwnd): &(i32, i32, i32, i32, isize)| {
+                        rect_intersection(src, (x, y, w, h))
+                            .map(|overlap| (source_hwnd, src, hwnd, (x, y, w, h), overlap))
+                    };
+                    let mut ordinary_overlap = false;
+                    for hit in external_above_overlay.iter().filter_map(intersection) {
+                        if win32::is_topmost(hit.2) {
+                            return Some(hit);
+                        }
+                        ordinary_overlap = true;
+                    }
+                    if !ordinary_overlap {
+                        return None;
+                    }
+
+                    // A reveal/restack can move an ordinary window ahead of the
+                    // overlay between periodic checks. Reconcile once, before
+                    // input dispatch, then use fresh geometry for stop AND handoff.
+                    repair_session_overlay_order(
+                        s,
+                        overlay_hwnd,
+                        gui_priority_topmost,
+                        gui_priority_hwnd,
+                        panel_visible,
+                        panel_hwnd,
+                    );
+                    external_above_overlay =
+                        win32::external_window_rects_above_overlay(overlay_hwnd, source_hwnd);
+                    external_above_overlay.iter().find_map(intersection)
                 })
             }
         };
@@ -12336,17 +13237,34 @@ fn engine_main(
                             let mut pending = pack.pending;
                             pending.submitted_at = Instant::now();
                             if pair_trace() {
-                                log::info!("pair-trace: ev=job-submitted pair={} since_retire_ms={:.3} fence_wait_ms={:.3}", pending.pair_id,
-                                    s.gpu_interp_last_retired_diag.map(|(_,_,t)|t.elapsed().as_secs_f64()*1000.0).unwrap_or(-1.0),
-                                    elapsed.as_secs_f64()*1000.0);
+                                log::info!(
+                                    "pair-trace: ev=job-submitted pair={} since_retire_ms={:.3} fence_wait_ms={:.3}",
+                                    pending.pair_id,
+                                    s.gpu_interp_last_retired_diag
+                                        .map(|(_, _, t)| t.elapsed().as_secs_f64() * 1000.0)
+                                        .unwrap_or(-1.0),
+                                    elapsed.as_secs_f64() * 1000.0
+                                );
                             }
                             if crate::logging::diagnostics_enabled() {
-                                if let Some((generation, previous_pair, retired)) = s.gpu_interp_last_retired_diag {
-                                    if generation == pending.generation && previous_pair.checked_add(1) == Some(pending.pair_id)
-                                        && (previous_pair < 3 || previous_pair % 120 <= 1) {
-                                        log::info!("interp-gpu-next-pair-gap: previous_pair={} pair={} generation={} gap_ms={:.3} scope=previous-retire-to-next-worker-submit includes_capture_prefix_pack=true gpu_idle_not_proven=true",
-                                            previous_pair, pending.pair_id, generation,
-                                            pending.submitted_at.saturating_duration_since(retired).as_secs_f64()*1000.0);
+                                if let Some((generation, previous_pair, retired)) =
+                                    s.gpu_interp_last_retired_diag
+                                {
+                                    if generation == pending.generation
+                                        && previous_pair.checked_add(1) == Some(pending.pair_id)
+                                        && (previous_pair < 3 || previous_pair % 120 <= 1)
+                                    {
+                                        log::info!(
+                                            "interp-gpu-next-pair-gap: previous_pair={} pair={} generation={} gap_ms={:.3} scope=previous-retire-to-next-worker-submit includes_capture_prefix_pack=true gpu_idle_not_proven=true",
+                                            previous_pair,
+                                            pending.pair_id,
+                                            generation,
+                                            pending
+                                                .submitted_at
+                                                .saturating_duration_since(retired)
+                                                .as_secs_f64()
+                                                * 1000.0
+                                        );
                                     }
                                 }
                             }
@@ -12446,7 +13364,9 @@ fn engine_main(
             .capture_resolution_resize_intent
             .is_some()
         {
-            if !CAPTURE_GEOMETRY_PRESENT_FREEZE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if !CAPTURE_GEOMETRY_PRESENT_FREEZE_LOGGED
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
                 log::info!(
                     "capture-geometry-present-freeze: action=hold-last-complete-frame reason=resize-intent-before-transaction"
                 );
@@ -12454,7 +13374,8 @@ fn engine_main(
             overlay.win.pump_messages();
             continue;
         }
-        if CAPTURE_GEOMETRY_PRESENT_FREEZE_LOGGED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if CAPTURE_GEOMETRY_PRESENT_FREEZE_LOGGED.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             log::info!("capture-geometry-present-freeze: action=released");
         }
 
@@ -12575,18 +13496,34 @@ fn engine_main(
             }
             overlay.win.pump_messages();
             if s.gpu_interp_pending.is_some() {
-                if let Some(deadline) = s.drba_present_queue.front()
-                    .filter(|queued| queued.fractional_tail).and_then(|queued| queued.fixed_deadline) {
-                    wait_until_with_pump(&mut overlay, fractional_tail_prepare_at(deadline,
-                        s.drba_present_queue.front().map(|q|q.output_period).unwrap_or(1.0/60.0)));
-                } else { std::thread::yield_now(); }
-            } else { std::thread::yield_now(); }
+                if let Some(deadline) = s
+                    .drba_present_queue
+                    .front()
+                    .filter(|queued| queued.fractional_tail)
+                    .and_then(|queued| queued.fixed_deadline)
+                {
+                    wait_until_with_pump(
+                        &mut overlay,
+                        fractional_tail_prepare_at(
+                            deadline,
+                            s.drba_present_queue
+                                .front()
+                                .map(|q| q.output_period)
+                                .unwrap_or(1.0 / 60.0),
+                        ),
+                    );
+                } else {
+                    std::thread::yield_now();
+                }
+            } else {
+                std::thread::yield_now();
+            }
             continue;
         }
 
         // GPU pixel delivery supports NeoArc and verified B570 DirectML SISR/interpolation. CPU-only
         // optional preprocessing keeps the established capture route explicitly.
-        let gpu_capture_requested=(factory.onnx_preference()==OnnxBackendPreference::NeoArc
+        let gpu_capture_requested = (factory.onnx_preference()==OnnxBackendPreference::NeoArc
             ||(factory.onnx_preference()==OnnxBackendPreference::DirectML&&s.chain.supports_dml_wgl_capture()))
             && !s.capture_hdr && !s.duplicate_frame_reduction
             && !s.chain.has_neodeint()
@@ -12756,10 +13693,23 @@ fn engine_main(
         } else {
             Duration::from_millis(20)
         };
-        let capture_wait = s.drba_present_queue.front()
-            .filter(|queued| queued.fractional_tail).and_then(|queued| queued.fixed_deadline)
-            .map(|deadline|capture_wait.min(fractional_tail_prepare_at(deadline,
-                s.drba_present_queue.front().map(|q|q.output_period).unwrap_or(1.0/60.0)).saturating_duration_since(Instant::now())))
+        let capture_wait = s
+            .drba_present_queue
+            .front()
+            .filter(|queued| queued.fractional_tail)
+            .and_then(|queued| queued.fixed_deadline)
+            .map(|deadline| {
+                capture_wait.min(
+                    fractional_tail_prepare_at(
+                        deadline,
+                        s.drba_present_queue
+                            .front()
+                            .map(|q| q.output_period)
+                            .unwrap_or(1.0 / 60.0),
+                    )
+                    .saturating_duration_since(Instant::now()),
+                )
+            })
             .unwrap_or(capture_wait);
         let mut got_new = s.source.wait_new(capture_wait);
         let lookahead_ready = !temporal_lookahead
@@ -12778,18 +13728,30 @@ fn engine_main(
         // first; the frame stays queued for the next iteration (one slot at
         // most). Cheap copies (no heavy post chain) never defer.
         // CHIDESCALER_CAPTURE_DEFER_TAKE=off disables.
-        let defer_take = queued_capture && lookahead_ready
+        let defer_take = queued_capture
+            && lookahead_ready
             && s.capture_upload_ema_ms > 1.0
             && capture_defer_take_enabled()
-            && s.drba_present_queue.front()
+            && s.drba_present_queue
+                .front()
                 .filter(|queued| queued.fractional_tail)
-                .and_then(|queued| queued.fixed_deadline.map(|d| fractional_tail_prepare_at(d, queued.output_period)))
-                .is_some_and(|prepare_at| prepare_at.saturating_duration_since(Instant::now())
-                    < Duration::from_secs_f64((s.capture_upload_ema_ms + 0.7) / 1000.0));
+                .and_then(|queued| {
+                    queued
+                        .fixed_deadline
+                        .map(|d| fractional_tail_prepare_at(d, queued.output_period))
+                })
+                .is_some_and(|prepare_at| {
+                    prepare_at.saturating_duration_since(Instant::now())
+                        < Duration::from_secs_f64((s.capture_upload_ema_ms + 0.7) / 1000.0)
+                });
         if defer_take {
             s.capture_take_deferred = s.capture_take_deferred.wrapping_add(1);
             if s.capture_take_deferred <= 3 || s.capture_take_deferred % 1200 == 0 {
-                log::info!("capture-take-deferred: count={} copy_ema_ms={:.2} reason=parked-tail-due-first", s.capture_take_deferred, s.capture_upload_ema_ms);
+                log::info!(
+                    "capture-take-deferred: count={} copy_ema_ms={:.2} reason=parked-tail-due-first",
+                    s.capture_take_deferred,
+                    s.capture_upload_ema_ms
+                );
             }
         }
         let mut took_frame = if defer_take {
@@ -12816,11 +13778,17 @@ fn engine_main(
         } else {
             s.source.take_latest(&mut s.frame)
         };
-        if !took_frame && s.drba_present_queue.front().is_some_and(|queued|queued.fractional_tail) {
+        if !took_frame
+            && s.drba_present_queue
+                .front()
+                .is_some_and(|queued| queued.fractional_tail)
+        {
             overlay.win.pump_messages();
             continue;
         }
-        if took_frame && !gpu_capture_requested {s.frame.ensure_host()?;}
+        if took_frame && !gpu_capture_requested {
+            s.frame.ensure_host()?;
+        }
         if took_frame && s.capture_canvas_suspended_for_fullscreen {
             let monitor_size = (s.monitor_rect.2, s.monitor_rect.3);
             let capture_size = s.frame.capture_size();
@@ -13768,7 +14736,7 @@ fn engine_main(
                     {
                         let mut state = status.lock().unwrap();
                         state.onnx_neoamd_stages = usage.neoamd;
-        state.onnx_neortx_stages = usage.neortx;
+                        state.onnx_neortx_stages = usage.neortx;
                         state.onnx_tensorrt_stages = usage.tensorrt;
                         state.onnx_cuda_stages = usage.cuda;
                         state.onnx_directml_fallbacks = usage.directml_fallback;
@@ -13790,11 +14758,18 @@ fn engine_main(
             }
         }
         let capture_delivery_seq = s.frame.seq;
-        if interp_active && got_new && took_frame && (capture_delivery_seq % 30 <= 3 || capture_delivery_seq <= 3) {
+        if interp_active
+            && got_new
+            && took_frame
+            && (capture_delivery_seq % 30 <= 3 || capture_delivery_seq <= 3)
+        {
             log::info!(
                 "interp-capture-dequeue: seq={} source_time={:?} queued={} cap_skip={} interp_active={}",
-                capture_delivery_seq, s.frame.source_time_100ns,
-                s.source.queued_len(), cap_skip, interp_active,
+                capture_delivery_seq,
+                s.frame.source_time_100ns,
+                s.source.queued_len(),
+                cap_skip,
+                interp_active,
             );
         }
         if got_new && took_frame {
@@ -13992,7 +14967,10 @@ fn engine_main(
                 // During interpolation the pending pair owns the visible
                 // timeline. Replaying the last texture here can show a later
                 // real endpoint before that pair's midpoint, then jump back.
-                if should_present && !interp_active && let Some(tex) = s.last_tex {
+                if should_present
+                    && !interp_active
+                    && let Some(tex) = s.last_tex
+                {
                     if overlay.present(&mut gc, tex).is_ok() {
                         s.last_present = now;
                         s.strict_static_last_present = now;
@@ -14134,9 +15112,7 @@ fn engine_main(
                         .zip(s.frame.source_time_100ns)
                         .and_then(|(previous, current)| {
                             (current > previous).then_some(
-                                (current - previous) as f64
-                                    / 10_000_000.0
-                                    / capture_steps as f64,
+                                (current - previous) as f64 / 10_000_000.0 / capture_steps as f64,
                             )
                         });
                     let steps = if s.source.queued_dropped() > 0
@@ -14552,7 +15528,8 @@ fn engine_main(
                     s.interp_worker = None;
                     s.interp_pending = None;
                 }
-                let (
+                let (query, query_from_cache) = interp_stage_query_v1009(s, &ist);
+                let InterpStageQuery {
                     need,
                     delayed,
                     rgba_direct,
@@ -14561,28 +15538,8 @@ fn engine_main(
                     neoamd_cpu_visible,
                     neoamd_stream_supported,
                     neoarc_stream_supported,
-                ) = {
-                    let ist = ist.lock().unwrap();
-                    (
-                        ist.interp_frames(),
-                        ist.interp_delayed(),
-                        matches!(
-                            &ist.interp,
-                            crate::render::onnx_stage::InterpKind::RifeV1 { .. }
-                                | crate::render::onnx_stage::InterpKind::Drba
-                        ),
-                        ist.provider == crate::render::onnx_stage::OnnxProvider::DirectML
-                            && matches!(
-                                &ist.interp,
-                                crate::render::onnx_stage::InterpKind::RifeV1 { .. }
-                            ),
-                        ist.provider == crate::render::onnx_stage::OnnxProvider::DirectML
-                            && matches!(&ist.interp, crate::render::onnx_stage::InterpKind::Drba),
-                        ist.provider == crate::render::onnx_stage::OnnxProvider::NeoAMD,
-                        ist.supports_neoamd_interp_stream(),
-                        ist.supports_neoarc_interp_stream() || ist.supports_arc_dml_cpu_stream(),
-                    )
-                };
+                    ..
+                } = query;
                 s.directml_drba_capture_queue = directml_drba;
                 let interp_index = s.chain.interp_index().unwrap_or(0);
                 let post_chain_start = (interp_index + 1).min(s.chain.stage_count());
@@ -14593,7 +15550,15 @@ fn engine_main(
                 // presentation; provider outputs are not allowed to overtake/reuse a
                 // visible pair. The bridge itself remains the established conservative
                 // DirectML interop implementation (no new fast/direct mode here).
-                let gpu_capable = !s.frame.hdr && ist.lock().unwrap().supports_interp_gpu();
+                // v1009: a cached NeoAMD/NeoRTX stream snapshot already holds this
+                // (always false for those providers); every other route keeps the
+                // original blocking query.
+                let gpu_capable = !s.frame.hdr
+                    && if query_from_cache {
+                        query.gpu_capable
+                    } else {
+                        ist.lock().unwrap().supports_interp_gpu()
+                    };
                 if gpu_capable {
                     let input = upload_session_frame_timed(&mut gc, s);
                     let mut pre_probe = |name: &str, kind: StageKind, ms: f64| {
@@ -14742,15 +15707,25 @@ fn engine_main(
                         }
                         let dropped = s.source.queued_dropped();
                         let previous = LAST_DROPPED.with(|c| c.replace(dropped));
-                        let gap = previous != u64::MAX && dropped > previous && !s.gpu_interp_hist.is_empty();
-                        let bridge = gap && dropped - previous == 1
+                        let gap = previous != u64::MAX
+                            && dropped > previous
+                            && !s.gpu_interp_hist.is_empty();
+                        let bridge = gap
+                            && dropped - previous == 1
                             && continuity == GpuInterpContinuity::Continuous
-                            && std::env::var("CHIDESCALER_INTERP_QUEUE_GAP").ok().as_deref() != Some("reset");
+                            && std::env::var("CHIDESCALER_INTERP_QUEUE_GAP")
+                                .ok()
+                                .as_deref()
+                                != Some("reset");
                         if bridge {
                             s.queue_gap_bridged = s.queue_gap_bridged.saturating_add(1);
                             if s.queue_gap_bridged <= 3 || s.queue_gap_bridged % 60 == 0 {
-                                log::info!("interp-gpu-queue-gap-bridged: seq={} queue_dropped={} total={} action=keep-history-interpolate-two-period-interval",
-                                    s.frame.seq, dropped, s.queue_gap_bridged);
+                                log::info!(
+                                    "interp-gpu-queue-gap-bridged: seq={} queue_dropped={} total={} action=keep-history-interpolate-two-period-interval",
+                                    s.frame.seq,
+                                    dropped,
+                                    s.queue_gap_bridged
+                                );
                             }
                         }
                         gap && !bridge
@@ -14856,26 +15831,41 @@ fn engine_main(
                     // v1000: hold the interpolation clock against estimator flips.
                     // Only a locked estimate is held; the arrival-interval fallback
                     // used before the estimator converges passes through as before.
-                    let source_period = if delayed { source_period } else if s.cadence.period_s().is_none() {
+                    let source_period = if delayed {
+                        source_period
+                    } else if s.cadence.period_s().is_none() {
                         s.interp_period_hold = InterpPeriodHold::default();
                         source_period
                     } else {
-                        hold_interp_source_period(&mut s.interp_period_hold, source_period, s.interp_generation)
+                        hold_interp_source_period(
+                            &mut s.interp_period_hold,
+                            source_period,
+                            s.interp_generation,
+                        )
                     };
                     // v997: never compute mids the display cannot show. With a
                     // source/refresh ratio that is (nearly) an integer N, a larger
                     // multiplier is presented as xN (24p on 240 Hz: x15 -> x10;
                     // on a 360 Hz display x15 stays x15). Capacity (output surfaces)
                     // keeps the selected multiplier, so nothing is rebuilt.
-                    let phase_code = if delayed { interp_factor } else {
-                        refresh_limited_interp_code(interp_factor, source_period, s.monitor_refresh_hz)
+                    let phase_code = if delayed {
+                        interp_factor
+                    } else {
+                        refresh_limited_interp_code(
+                            interp_factor,
+                            source_period,
+                            s.monitor_refresh_hz,
+                        )
                     };
                     if phase_code != s.refresh_limited_logged_code {
                         s.refresh_limited_logged_code = phase_code;
                         if phase_code != interp_factor {
                             log::info!(
                                 "interp-refresh-cap: requested=x{} effective=x{} source_period_ms={:.3} refresh_hz={:.2} reason=display-cannot-show-more",
-                                interp_factor, phase_code, source_period * 1000.0, s.monitor_refresh_hz.unwrap_or(0.0)
+                                interp_factor,
+                                phase_code,
+                                source_period * 1000.0,
+                                s.monitor_refresh_hz.unwrap_or(0.0)
                             );
                         }
                     }
@@ -14888,7 +15878,14 @@ fn engine_main(
                         false,
                         &mut s.flow_output_cadence,
                     );
-                    log_fractional_grid(phase_code,s.frame.seq,Some(source_period),s.monitor_refresh_hz,output_ratio,&phases);
+                    log_fractional_grid(
+                        phase_code,
+                        s.frame.seq,
+                        Some(source_period),
+                        s.monitor_refresh_hz,
+                        output_ratio,
+                        &phases,
+                    );
                     let present_real = phases.last().is_some_and(|phase| *phase >= 1.0 - 1e-5);
                     let requested_timesteps = phases
                         .into_iter()
@@ -14902,7 +15899,8 @@ fn engine_main(
                     // normal presentation-frame loss is allowed downstream; the
                     // interpolation contract itself remains intact. NeoAMD keeps
                     // its already-proven adaptive admission path unchanged.
-                    s.rife_admission_active = dml_rife && !delayed && rife_overload_admission_enabled();
+                    s.rife_admission_active =
+                        dml_rife && !delayed && rife_overload_admission_enabled();
                     let timesteps = if directml_drba {
                         requested_timesteps.clone()
                     } else if s.rife_admission_active && history_ready && s.drba_perf_samples > 0 {
@@ -15284,7 +16282,8 @@ fn engine_main(
                         // into a visible cell/dot pattern every other frame.
                         // Conversion remains GPU-resident and adds no CPU copy.
                         let preserve_float_after_dml = false;
-                        let sequences: Vec<_> = s.gpu_interp_hist.iter().map(|frame| frame.seq).collect();
+                        let sequences: Vec<_> =
+                            s.gpu_interp_hist.iter().map(|frame| frame.seq).collect();
                         let prepared = stage.prepare_interp_gpu_history(
                             &mut gc,
                             &history,
@@ -15338,7 +16337,10 @@ fn engine_main(
                     // period; latency grew, capture overflowed and fps fell
                     // (~190 vs ~215 at x10). CHIDESCALER_NEOARC_LATE_REBASE=on.
                     s.flow_output_cadence.late_rebase = interp_name.contains("[NeoARC]")
-                        && std::env::var("CHIDESCALER_NEOARC_LATE_REBASE").ok().as_deref() == Some("on");
+                        && std::env::var("CHIDESCALER_NEOARC_LATE_REBASE")
+                            .ok()
+                            .as_deref()
+                            == Some("on");
                     let pending = PendingGpuInterp {
                         generation: s.interp_generation,
                         pair_id,
@@ -15396,10 +16398,18 @@ fn engine_main(
                             // lengthened the retire->submit gap to 9-20 ms and caused
                             // periodic hitches even at x5. CHIDESCALER_NEOARC_FAST_HANDOFF=on.
                             let neoarc_fast_handoff = pending.metric_name.contains("[NeoARC]")
-                                && std::env::var("CHIDESCALER_NEOARC_FAST_HANDOFF").ok().as_deref() == Some("on");
+                                && std::env::var("CHIDESCALER_NEOARC_FAST_HANDOFF")
+                                    .ok()
+                                    .as_deref()
+                                    == Some("on");
                             if pair_trace() {
-                                log::info!("pair-trace: ev=prepare-issued pair={} since_retire_ms={:.3}", pair_id,
-                                    s.gpu_interp_last_retired_diag.map(|(_,_,t)|t.elapsed().as_secs_f64()*1000.0).unwrap_or(-1.0));
+                                log::info!(
+                                    "pair-trace: ev=prepare-issued pair={} since_retire_ms={:.3}",
+                                    pair_id,
+                                    s.gpu_interp_last_retired_diag
+                                        .map(|(_, _, t)| t.elapsed().as_secs_f64() * 1000.0)
+                                        .unwrap_or(-1.0)
+                                );
                             }
                             s.gpu_interp_pack_pending = Some(PendingGpuPack {
                                 fence,
@@ -15410,7 +16420,9 @@ fn engine_main(
                             if neoarc_fast_handoff {
                                 match gc.wait_commands_fence(fence, Duration::from_millis(2)) {
                                     Ok(_) => {}
-                                    Err(error) => log::warn!("neoarc-fast-handoff: fence wait failed reason={error} action=normal-poll"),
+                                    Err(error) => log::warn!(
+                                        "neoarc-fast-handoff: fence wait failed reason={error} action=normal-poll"
+                                    ),
                                 }
                             }
                             overlay.win.pump_messages();
@@ -15532,7 +16544,11 @@ fn engine_main(
                         }
                     }
                 } else if rgba_direct {
-                    (s.frame.w, s.frame.h, pooled_copy(&mut s.frame_pool, &s.frame.data))
+                    (
+                        s.frame.w,
+                        s.frame.h,
+                        pooled_copy(&mut s.frame_pool, &s.frame.data),
+                    )
                 } else {
                     (s.frame.w, s.frame.h, rgba_to_rgb(&s.frame.data))
                 };
@@ -15821,7 +16837,14 @@ fn engine_main(
                             false,
                             &mut s.flow_output_cadence,
                         );
-                        log_fractional_grid(interp_factor,s.frame.seq,source_period_s,s.monitor_refresh_hz,output_ratio,&phases);
+                        log_fractional_grid(
+                            interp_factor,
+                            s.frame.seq,
+                            source_period_s,
+                            s.monitor_refresh_hz,
+                            output_ratio,
+                            &phases,
+                        );
                         let present_real = phases.last().is_some_and(|phase| *phase >= 1.0 - 1e-5);
                         let requested_ts: Vec<f32> = phases
                             .into_iter()
@@ -15936,7 +16959,8 @@ fn engine_main(
                                 pair_dt,
                                 chain_start_index: post_chain_start,
                                 neoamd_cpu_visible,
-                                neoamd_stream_slots: neoamd_stream_supported || neoarc_stream_supported,
+                                neoamd_stream_slots: neoamd_stream_supported
+                                    || neoarc_stream_supported,
                                 neoarc_stream_slots: neoarc_stream_supported,
                             }),
                         )
@@ -16103,10 +17127,23 @@ fn engine_main(
                     && s.last_process_ms / 1000.0 > s.arrival_interval * 0.9;
                 let can_interpolate = s.hist.len() + 1 >= need && !behind;
                 let will_present_delayed = delayed && s.hist.len() >= 3;
-                let legacy_ratio=onnx_output_ratio(interp_factor,s.cadence.period_s(),s.monitor_refresh_hz);
-                let legacy_phases=if can_interpolate{onnx_interpolation_phases(interp_factor,legacy_ratio,false,&mut s.flow_output_cadence)}else{vec![1.0]};
-                let legacy_present_real=legacy_phases.last().is_some_and(|t|*t>=1.0-1e-5);
-                let legacy_ts:Vec<f32>=legacy_phases.into_iter().filter(|t|*t<1.0-1e-5).collect();
+                let legacy_ratio =
+                    onnx_output_ratio(interp_factor, s.cadence.period_s(), s.monitor_refresh_hz);
+                let legacy_phases = if can_interpolate {
+                    onnx_interpolation_phases(
+                        interp_factor,
+                        legacy_ratio,
+                        false,
+                        &mut s.flow_output_cadence,
+                    )
+                } else {
+                    vec![1.0]
+                };
+                let legacy_present_real = legacy_phases.last().is_some_and(|t| *t >= 1.0 - 1e-5);
+                let legacy_ts: Vec<f32> = legacy_phases
+                    .into_iter()
+                    .filter(|t| *t < 1.0 - 1e-5)
+                    .collect();
                 if s.last_neoflow_log.elapsed() >= Duration::from_secs(1) {
                     log::info!(
                         "onnx-interp-state: name={} factor={} need={} hist={} delayed={} behind={} can_interpolate={} arrival_ms={:.2} last_process_ms={:.2}",
@@ -16132,14 +17169,19 @@ fn engine_main(
                     let mut interp_total_ms = 0.0;
                     if delayed && factor > 2 {
                         let interp_t0 = Instant::now();
-                        let ts=legacy_ts.clone();
+                        let ts = legacy_ts.clone();
                         let results = {
                             let mut frames: Vec<&[u8]> =
                                 s.hist.iter().map(|f| f.data.as_slice()).collect();
                             frames.push(&cur_frame);
                             let mut ist = ist.lock().unwrap();
-                            let results =
-                                ist.process_interp_rgba8_pair(s.frame.w, s.frame.h, &frames, &ts, factor as usize);
+                            let results = ist.process_interp_rgba8_pair(
+                                s.frame.w,
+                                s.frame.h,
+                                &frames,
+                                &ts,
+                                factor as usize,
+                            );
                             if stats {
                                 if let Some(p) = ist.last_interp_profile() {
                                     metrics.probe("Frame interpolation pack", "cpu", p.pack_ms);
@@ -16153,8 +17195,22 @@ fn engine_main(
                         match results {
                             Ok(results) => {
                                 for (index, (mw, mh, mid)) in results.into_iter().enumerate() {
-                                    let phase=ts[index];
-                                    if interp_factor==INTERP_25_CODE{wait_fractional_start(&mut s.flow_output_cadence,&mut overlay,s.cadence.period_s().unwrap_or(s.arrival_interval),phase);s.flow_output_cadence.wait_for_present(&mut overlay,s.cadence.period_s().unwrap_or(s.arrival_interval)/legacy_ratio,vsync_on,true);}
+                                    let phase = ts[index];
+                                    if interp_factor == INTERP_25_CODE {
+                                        wait_fractional_start(
+                                            &mut s.flow_output_cadence,
+                                            &mut overlay,
+                                            s.cadence.period_s().unwrap_or(s.arrival_interval),
+                                            phase,
+                                        );
+                                        s.flow_output_cadence.wait_for_present(
+                                            &mut overlay,
+                                            s.cadence.period_s().unwrap_or(s.arrival_interval)
+                                                / legacy_ratio,
+                                            vsync_on,
+                                            true,
+                                        );
+                                    }
                                     let mid_t0 = Instant::now();
                                     let tex = gc.upload_rgb8(mw, mh, &mid);
                                     process_and_present(
@@ -16177,10 +17233,12 @@ fn engine_main(
                                     } else {
                                         s.arrival_interval
                                     };
-                                    let target =
-                                        (pacing_period * phase as f64).min(0.08);
+                                    let target = (pacing_period * phase as f64).min(0.08);
                                     let spent = t0.elapsed().as_secs_f64();
-                                    if interp_factor!=INTERP_25_CODE&&!vsync_on && target > spent {
+                                    if interp_factor != INTERP_25_CODE
+                                        && !vsync_on
+                                        && target > spent
+                                    {
                                         wait_until_with_pump(
                                             &mut overlay,
                                             Instant::now()
@@ -16245,7 +17303,21 @@ fn engine_main(
                                             upload_t0.elapsed().as_secs_f64() * 1000.0,
                                         );
                                     }
-                                    if interp_factor==INTERP_25_CODE{wait_fractional_start(&mut s.flow_output_cadence,&mut overlay,s.cadence.period_s().unwrap_or(s.arrival_interval),t);s.flow_output_cadence.wait_for_present(&mut overlay,s.cadence.period_s().unwrap_or(s.arrival_interval)/legacy_ratio,vsync_on,true);}
+                                    if interp_factor == INTERP_25_CODE {
+                                        wait_fractional_start(
+                                            &mut s.flow_output_cadence,
+                                            &mut overlay,
+                                            s.cadence.period_s().unwrap_or(s.arrival_interval),
+                                            t,
+                                        );
+                                        s.flow_output_cadence.wait_for_present(
+                                            &mut overlay,
+                                            s.cadence.period_s().unwrap_or(s.arrival_interval)
+                                                / legacy_ratio,
+                                            vsync_on,
+                                            true,
+                                        );
+                                    }
                                     process_and_present(
                                         &mut gc,
                                         &mut overlay,
@@ -16267,10 +17339,12 @@ fn engine_main(
                                     } else {
                                         s.arrival_interval
                                     };
-                                    let target =
-                                        (pacing_period * t as f64).min(0.08);
+                                    let target = (pacing_period * t as f64).min(0.08);
                                     let spent = t0.elapsed().as_secs_f64();
-                                    if interp_factor!=INTERP_25_CODE&&!vsync_on && target > spent {
+                                    if interp_factor != INTERP_25_CODE
+                                        && !vsync_on
+                                        && target > spent
+                                    {
                                         wait_until_with_pump(
                                             &mut overlay,
                                             Instant::now()
@@ -16300,8 +17374,22 @@ fn engine_main(
                 // DRBA runs one frame behind: after the in-betweens, present
                 // the DELAYED real frame (hist[-1] = f(n+1)), not the newest
                 if delayed && s.hist.len() >= 3 {
-                    if !legacy_present_real{s.hist.push_back(HistFrame::from_frame(&s.frame,cur_frame));while s.hist.len()>3{s.hist.pop_front();}overlay.win.pump_messages();continue;}
-                    if interp_factor==INTERP_25_CODE{s.flow_output_cadence.wait_for_present(&mut overlay,s.cadence.period_s().unwrap_or(s.arrival_interval)/legacy_ratio,vsync_on,true);}
+                    if !legacy_present_real {
+                        s.hist.push_back(HistFrame::from_frame(&s.frame, cur_frame));
+                        while s.hist.len() > 3 {
+                            s.hist.pop_front();
+                        }
+                        overlay.win.pump_messages();
+                        continue;
+                    }
+                    if interp_factor == INTERP_25_CODE {
+                        s.flow_output_cadence.wait_for_present(
+                            &mut overlay,
+                            s.cadence.period_s().unwrap_or(s.arrival_interval) / legacy_ratio,
+                            vsync_on,
+                            true,
+                        );
+                    }
                     let real_t0 = Instant::now();
                     let delayed_frame = s.hist.back().cloned().unwrap();
                     let tex = if rgba_direct {
@@ -16338,8 +17426,18 @@ fn engine_main(
                 while s.hist.len() > need.saturating_sub(1).max(1) {
                     s.hist.pop_front();
                 }
-                if !legacy_present_real{overlay.win.pump_messages();continue;}
-                if can_interpolate&&interp_factor==INTERP_25_CODE{s.flow_output_cadence.wait_for_present(&mut overlay,s.cadence.period_s().unwrap_or(s.arrival_interval)/legacy_ratio,vsync_on,true);}
+                if !legacy_present_real {
+                    overlay.win.pump_messages();
+                    continue;
+                }
+                if can_interpolate && interp_factor == INTERP_25_CODE {
+                    s.flow_output_cadence.wait_for_present(
+                        &mut overlay,
+                        s.cadence.period_s().unwrap_or(s.arrival_interval) / legacy_ratio,
+                        vsync_on,
+                        true,
+                    );
+                }
             } else {
                 // interpolation stage removed from the chain: drop history
                 // and the pipeline (worker drop discards queued results)
@@ -16378,7 +17476,10 @@ fn engine_main(
                 FrameTiming::from_frame(&s.frame, real_t0)
             };
             let phase_trace_slow = phase_trace_enabled()
-                && phase_capture_started.duration_since(phase_tick_started).as_secs_f64() > 0.0012;
+                && phase_capture_started
+                    .duration_since(phase_tick_started)
+                    .as_secs_f64()
+                    > 0.0012;
             if crate::logging::diagnostics_enabled()
                 && captures > 1
                 && (s.phase_diag_samples < 12 || phase_trace_slow)
@@ -16736,7 +17837,9 @@ fn engine_main(
                         );
                     } else {
                         if !s.frame.hdr
-                            && s.chain.mvutensils_stage().is_some_and(|(index, _)| index == 0)
+                            && s.chain
+                                .mvutensils_stage()
+                                .is_some_and(|(index, _)| index == 0)
                         {
                             s.chain.store_mvutensils_cpu_boundary_copy(
                                 s.frame.w,
@@ -17422,6 +18525,8 @@ fn start_session(
             last_present: Instant::now(),
             last_present_started: Instant::now(),
             dml_early_tail_logged: false,
+            interp_query_cache: None,
+            neoamd_interp_imports: Vec::new(),
             neoarc_early_tail_logged: false,
             queue_gap_bridged: 0,
             last_present_refresh: None,
@@ -17439,6 +18544,7 @@ fn start_session(
             hid_source,
             hide_source_pending,
             src_was_topmost,
+            source_topmost_promoted: !source_monitor_fullscreen && !source_mutation_sensitive,
             source_restore_rect,
             source_restore_placement,
             source_was_maximized,
@@ -17503,7 +18609,7 @@ fn start_session(
             cadence_last_capture_seq: None,
             smooth_pacer: SmoothPacer::default(),
             paced_present_deadline: None,
-            intel_early_present_prepare:0,
+            intel_early_present_prepare: 0,
             flow_output_cadence: FlowOutputCadence::default(),
             present_cadence: PresentCadence::default(),
             cap_diag: CapDiag::new(),
@@ -17541,6 +18647,11 @@ fn start_session(
             interp_tail: None,
             interp_present_deadline: None,
             interp_catchup_carry: None,
+            vsync_cap_active: false,
+            vsync_cap_sum_ms: 0.0,
+            vsync_cap_n: 0,
+            vsync_cap_skipped: 0,
+            vsync_cap_window: None,
             frame_pool: Vec::new(),
             interp_post_warm: false,
             pre_chain_route_log_key: None,
@@ -17559,7 +18670,7 @@ fn start_session(
             last_resample_submit_ms: 0.0,
             last_post_submit_ms: 0.0,
             last_interp_post_ready_ms: 0.0,
-            interp_timing:None,
+            interp_timing: None,
             last_pacer_wait_ms: 0.0,
             last_present_call_ms: 0.0,
             gl_prev_present_fence: None,
@@ -18212,7 +19323,7 @@ fn stop_session(
     g.source_live_fullscreen = false;
     g.capture_resolution_resize_intent = None;
     g.onnx_neoamd_stages = 0;
-        g.onnx_neortx_stages = 0;
+    g.onnx_neortx_stages = 0;
     g.onnx_tensorrt_stages = 0;
     g.onnx_cuda_stages = 0;
     g.onnx_directml_fallbacks = 0;
@@ -18440,7 +19551,11 @@ fn capture_order_diag(frame: &crate::capture::wgc::FrameBuf) {
         }
     }
     let dist = |a: &[u8], b: &[u8]| -> f64 {
-        a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).abs() as f64).sum::<f64>() / a.len() as f64
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x as i32 - *y as i32).abs() as f64)
+            .sum::<f64>()
+            / a.len() as f64
     };
     SIGS.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -18467,17 +19582,34 @@ fn capture_order_diag(frame: &crate::capture::wgc::FrameBuf) {
 
 fn upload_session_frame_timed(gc: &mut GlContext, s: &mut Session) -> GpuTex {
     let started = Instant::now();
-    if let Some(view)=s.frame.gpu.as_ref() {
-        match gc.capture_gpu_copy(view,s.frame.w,s.frame.h) {
-            Ok(texture)=>{
-                s.last_upload_submit_ms=started.elapsed().as_secs_f64()*1000.0;
-                s.capture_upload_ema_ms = if s.capture_upload_ema_ms <= 0.0 { s.last_upload_submit_ms }
-                    else { s.capture_upload_ema_ms * 0.8 + s.last_upload_submit_ms.min(20.0) * 0.2 };
-                if s.frame.seq<10||s.frame.seq%120==0 {log::info!("capture-gpu-handoff: seq={} input={}x{} route=D3D11-WGL-GL host_pixel_bytes=0 copy_ms={:.3}",s.frame.seq,s.frame.w,s.frame.h,s.last_upload_submit_ms);}
+    if let Some(view) = s.frame.gpu.as_ref() {
+        match gc.capture_gpu_copy(view, s.frame.w, s.frame.h) {
+            Ok(texture) => {
+                s.last_upload_submit_ms = started.elapsed().as_secs_f64() * 1000.0;
+                s.capture_upload_ema_ms = if s.capture_upload_ema_ms <= 0.0 {
+                    s.last_upload_submit_ms
+                } else {
+                    s.capture_upload_ema_ms * 0.8 + s.last_upload_submit_ms.min(20.0) * 0.2
+                };
+                if s.frame.seq < 10 || s.frame.seq % 120 == 0 {
+                    log::info!(
+                        "capture-gpu-handoff: seq={} input={}x{} route=D3D11-WGL-GL host_pixel_bytes=0 copy_ms={:.3}",
+                        s.frame.seq,
+                        s.frame.w,
+                        s.frame.h,
+                        s.last_upload_submit_ms
+                    );
+                }
                 return texture;
             }
-            Err(error)=>{s.source.disable_gpu_delivery();log::warn!("capture-gpu-handoff-fallback: reason={error:#} action=host-capture-for-session");
-                if let Err(error)=s.frame.ensure_host(){log::error!("capture-host-recovery-failed: {error:#}");}
+            Err(error) => {
+                s.source.disable_gpu_delivery();
+                log::warn!(
+                    "capture-gpu-handoff-fallback: reason={error:#} action=host-capture-for-session"
+                );
+                if let Err(error) = s.frame.ensure_host() {
+                    log::error!("capture-host-recovery-failed: {error:#}");
+                }
             }
         }
     }
@@ -18541,9 +19673,13 @@ fn upload_frame_timed(gc: &mut GlContext, frame: &FrameBuf, last_ms: &mut f64) -
 /// Upload a captured frame. HDR normally became RGBA8 in the pre-chain stage;
 /// the fp16 branch is retained only as a malformed-frame safety fallback.
 fn upload_frame(gc: &mut GlContext, frame: &FrameBuf) -> GpuTex {
-    if let Some(view)=frame.gpu.as_ref() {
-        if let Ok(texture)=gc.capture_gpu_copy(view,frame.w,frame.h){return texture;}
-        if let Ok(pixels)=view.read_rgba(frame.w,frame.h){return gc.upload_rgba8(frame.w,frame.h,&pixels);}
+    if let Some(view) = frame.gpu.as_ref() {
+        if let Ok(texture) = gc.capture_gpu_copy(view, frame.w, frame.h) {
+            return texture;
+        }
+        if let Ok(pixels) = view.read_rgba(frame.w, frame.h) {
+            return gc.upload_rgba8(frame.w, frame.h, &pixels);
+        }
     }
     if frame.hdr {
         let t = gc.upload_rgba16f(frame.w, frame.h, &frame.data);
@@ -18618,14 +19754,24 @@ fn resize_static_rgba8_frame(frame: &mut FrameBuf, target: (i32, i32)) -> bool {
 fn fit_frame_canvas_dot_by_dot(frame: &mut FrameBuf, target: (i32, i32)) -> bool {
     let (sw, sh) = (frame.w, frame.h);
     let (dw, dh) = target;
-    if let Some(view)=frame.gpu.as_mut() {
-        if sw<=0||sh<=0||dw<=0||dh<=0||dw-sw>1||dh-sh>1{return false;}
-        let(cw,ch)=(sw.min(dw),sh.min(dh));let(sx,sy)=(((sw-cw)/2)as u32,((sh-ch)/2)as u32);
-        view.left+=sx.min(view.content_w.saturating_sub(1));view.top+=sy.min(view.content_h.saturating_sub(1));
-        view.content_w=view.content_w.saturating_sub(sx).max(1).min(cw as u32);
-        view.content_h=view.content_h.saturating_sub(sy).max(1).min(ch as u32);
-        view.black_extent=if dw>cw||dh>ch{Some((cw as u32,ch as u32))}else{None};
-        frame.w=dw;frame.h=dh;return true;
+    if let Some(view) = frame.gpu.as_mut() {
+        if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || dw - sw > 1 || dh - sh > 1 {
+            return false;
+        }
+        let (cw, ch) = (sw.min(dw), sh.min(dh));
+        let (sx, sy) = (((sw - cw) / 2) as u32, ((sh - ch) / 2) as u32);
+        view.left += sx.min(view.content_w.saturating_sub(1));
+        view.top += sy.min(view.content_h.saturating_sub(1));
+        view.content_w = view.content_w.saturating_sub(sx).max(1).min(cw as u32);
+        view.content_h = view.content_h.saturating_sub(sy).max(1).min(ch as u32);
+        view.black_extent = if dw > cw || dh > ch {
+            Some((cw as u32, ch as u32))
+        } else {
+            None
+        };
+        frame.w = dw;
+        frame.h = dh;
+        return true;
     }
     let bytes_per_pixel = if frame.hdr { 8usize } else { 4usize };
     if sw <= 0
@@ -18908,7 +20054,11 @@ fn interp_catchup_enabled() -> bool {
             std::env::var("CHIDESCALER_INTERP_CATCHUP").ok().as_deref(),
             Some("off") | Some("0")
         );
-        log::info!("interp-catchup-policy: enabled={} min_ratio={}", enabled, INTERP_CATCHUP_MIN_RATIO);
+        log::info!(
+            "interp-catchup-policy: enabled={} min_ratio={}",
+            enabled,
+            INTERP_CATCHUP_MIN_RATIO
+        );
         enabled
     })
 }
@@ -18952,6 +20102,206 @@ fn interp_catchup_next_deadline(
     (next, next_ideal, natural.saturating_duration_since(next))
 }
 
+/// v1013: refresh-capped slot selection (driver-forced V-Sync).
+fn vsync_cap_select_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !matches!(
+            std::env::var("CHIDESCALER_VSYNC_CAP_SELECT").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("off") | Some("0") | Some("false")
+        );
+        log::info!("vsync-cap-select-policy: enabled={} enter=present_block>=0.75refresh exit=present_block<0.25refresh (env CHIDESCALER_VSYNC_CAP_SELECT=off)", enabled);
+        enabled
+    })
+}
+
+/// v1009: per-tick interpolation stage facts read by the render thread.
+#[derive(Clone, Copy)]
+struct InterpStageQuery {
+    stage_ptr: usize,
+    need: usize,
+    delayed: bool,
+    rgba_direct: bool,
+    dml_rife: bool,
+    directml_drba: bool,
+    neoamd_cpu_visible: bool,
+    neoamd_stream_supported: bool,
+    neoarc_stream_supported: bool,
+    gpu_capable: bool,
+}
+
+impl InterpStageQuery {
+    fn read(ist: &crate::render::onnx_stage::OnnxStage, stage_ptr: usize) -> Self {
+        use crate::render::onnx_stage::{InterpKind, OnnxProvider};
+        Self {
+            stage_ptr,
+            need: ist.interp_frames(),
+            delayed: ist.interp_delayed(),
+            rgba_direct: matches!(&ist.interp, InterpKind::RifeV1 { .. } | InterpKind::Drba),
+            dml_rife: ist.provider == OnnxProvider::DirectML
+                && matches!(&ist.interp, InterpKind::RifeV1 { .. }),
+            directml_drba: ist.provider == OnnxProvider::DirectML
+                && matches!(&ist.interp, InterpKind::Drba),
+            neoamd_cpu_visible: ist.provider == OnnxProvider::NeoAMD,
+            neoamd_stream_supported: ist.supports_neoamd_interp_stream(),
+            neoarc_stream_supported: ist.supports_neoarc_interp_stream()
+                || ist.supports_arc_dml_cpu_stream(),
+            gpu_capable: ist.supports_interp_gpu(),
+        }
+    }
+}
+
+fn interp_query_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !matches!(
+            std::env::var("CHIDESCALER_INTERP_QUERY_CACHE")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("off" | "0")
+        );
+        log::info!("interp-query-cache-policy: enabled={enabled} scope=neoamd-neortx-stream-only");
+        enabled
+    })
+}
+
+/// v1009: the NeoAMD/NeoRTX stream worker holds the stage mutex for every
+/// generated phase and re-takes it immediately for the next one. Windows
+/// SRW locks are not fair, so a blocking lock here could wait until the
+/// worker ran out of ring slots (measured 11-15 ms with a 6-slot ring), and
+/// during that wait no slot was presented and no ring permit was returned.
+/// When the stage is busy and the previous snapshot of this same stage was a
+/// NeoAMD/NeoRTX stream session, reuse that snapshot: every field is then a
+/// function of the loaded provider/model only. A free mutex always refreshes
+/// the snapshot, and any other route keeps the original blocking read.
+fn interp_stage_query_v1009(
+    s: &mut Session,
+    ist: &Arc<Mutex<crate::render::onnx_stage::OnnxStage>>,
+) -> (InterpStageQuery, bool) {
+    let stage_ptr = Arc::as_ptr(ist) as usize;
+    if !interp_query_cache_enabled() {
+        let guard = ist.lock().unwrap();
+        return (InterpStageQuery::read(&guard, stage_ptr), false);
+    }
+    match ist.try_lock() {
+        Ok(guard) => {
+            let query = InterpStageQuery::read(&guard, stage_ptr);
+            drop(guard);
+            s.interp_query_cache = Some(query);
+            (query, false)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if let Some(cached) = s
+                .interp_query_cache
+                .filter(|q| q.stage_ptr == stage_ptr && q.neoamd_stream_supported && !q.gpu_capable)
+            {
+                static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = HITS.fetch_add(1, Ordering::Relaxed);
+                if n < 3 || n % 1200 == 0 {
+                    log::info!(
+                        "interp-query-cache-hit: count={} reason=stage-busy-with-stream-phase",
+                        n + 1
+                    );
+                }
+                return (cached, true);
+            }
+            let guard = ist.lock().unwrap();
+            let query = InterpStageQuery::read(&guard, stage_ptr);
+            drop(guard);
+            s.interp_query_cache = Some(query);
+            (query, false)
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            let guard = ist.lock().unwrap();
+            (InterpStageQuery::read(&guard, stage_ptr), false)
+        }
+    }
+}
+
+/// v1009: a geometry change makes the Backend Pack allocate a new set of
+/// shared outputs (new keys). The worker returns every ring permit before it
+/// prepares the new geometry, so outputs of any other geometry are no longer
+/// read or written; release their GL imports (and the D3D12 heaps they keep
+/// alive) now instead of at Stop. clear_external_buffer_key still waits for /
+/// quarantines an unfinished read fence.
+fn retire_stale_neoamd_interp_imports(gc: &mut GlContext, s: &mut Session, size: (i32, i32)) {
+    if std::env::var("CHIDESCALER_NEOAMD_IMPORT_RETIRE")
+        .ok()
+        .as_deref()
+        == Some("off")
+    {
+        return;
+    }
+    // Forget entries already released elsewhere (Stop, recovery); collect
+    // the still-imported outputs of another geometry.
+    let mut stale = Vec::new();
+    s.neoamd_interp_imports.retain(|&(key, imported)| {
+        if !gc.has_external_import(key) {
+            return false;
+        }
+        if imported != size {
+            stale.push(key);
+            return false;
+        }
+        true
+    });
+    if stale.is_empty() {
+        return;
+    }
+    for key in &stale {
+        gc.clear_external_buffer_key(*key);
+    }
+    log::info!(
+        "neoamd-interp-import-retire: count={} new_size={}x{} reason=geometry-change",
+        stale.len(),
+        size.0,
+        size.1
+    );
+}
+
+fn interp_deferred_read_permits_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !matches!(
+            std::env::var("CHIDESCALER_INTERP_DEFERRED_PERMIT").ok().as_deref().map(str::trim),
+            Some("off" | "0")
+        );
+        log::info!("interp-deferred-permit-policy: enabled={enabled} max_pending=2 scope=neoamd-neortx-shared-output");
+        enabled
+    })
+}
+
+/// v1009: retire presented shared outputs in present order. `block` waits for
+/// every fence (the original per-slot v816 wait); otherwise retire the ones
+/// already signalled and block only while more than `keep` remain.
+fn retire_deferred_read_permits(
+    gc: &mut GlContext,
+    s: &Session,
+    pending: &PendingInterp,
+    deferred: &mut std::collections::VecDeque<u64>,
+    block: bool,
+    keep: usize,
+) -> std::result::Result<(), String> {
+    while let Some(&key) = deferred.front() {
+        let must_wait = block || deferred.len() > keep;
+        let retired = if must_wait {
+            gc.wait_external_buffer_idle(key).map(|_| true)
+        } else {
+            gc.poll_external_buffer_idle(key)
+        }
+        .map_err(|error| format!("NeoAMD shared interpolation output GL fence failed: {error}"))?;
+        if !retired {
+            break;
+        }
+        deferred.pop_front();
+        if let Some(worker) = s.interp_worker.as_ref() {
+            worker.permit_next_slot(pending.pair_id);
+        }
+    }
+    Ok(())
+}
+
 fn drain_pending_interp_neoamd_stream(
     gc: &mut GlContext,
     overlay: &mut OverlayWindow,
@@ -18966,15 +20316,21 @@ fn drain_pending_interp_neoamd_stream(
     downscaler: crate::render::scaler::Kernel,
     pending: PendingInterp,
 ) -> bool {
-    let use_output_clock=s.smooth_pacing||s.flow_output_cadence.fractional_onnx;
-    let backend=if pending.neoarc_stream_slots{"NeoARC"}else{"NeoAMD"};
+    let use_output_clock = s.smooth_pacing || s.flow_output_cadence.fractional_onnx;
+    let backend = if pending.neoarc_stream_slots {
+        "NeoARC"
+    } else {
+        "NeoAMD"
+    };
     let drain_t0 = Instant::now();
     let gap_ms = s
         .interp_last_tick
         .map(|t| tick_t0.duration_since(t).as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
     let neoarc_initial_pair = pending.neoarc_stream_slots
-        && s.interp_worker.as_ref().is_some_and(|w| !w.neoarc_ready.load(Ordering::Acquire));
+        && s.interp_worker
+            .as_ref()
+            .is_some_and(|w| !w.neoarc_ready.load(Ordering::Acquire));
     s.interp_last_tick = Some(tick_t0);
     let pre_ms = drain_t0.duration_since(tick_t0).as_secs_f64() * 1000.0;
     let wait_take_ms = s
@@ -19009,19 +20365,48 @@ fn drain_pending_interp_neoamd_stream(
     let mut next_deadline = s.interp_present_deadline.unwrap_or_else(Instant::now);
     // The fractional (x2.5) display grid owns its own clock and deliberately
     // never short-catches-up; keep it on the exact v780/v978 behaviour.
-    let catchup_enabled = use_output_clock
-        && !s.flow_output_cadence.fractional_onnx
-        && interp_catchup_enabled();
+    let catchup_enabled =
+        use_output_clock && !s.flow_output_cadence.fractional_onnx && interp_catchup_enabled();
     let catchup_min_gap = interp_catchup_min_gap(output_step, s.monitor_refresh_hz);
     // Ideal time of the next slot, carried from the previous pair only if the
     // carried deadline was not reset or replaced in between.
-    let mut ideal_next: Option<Instant> = match (s.interp_catchup_carry.take(), s.interp_present_deadline) {
-        (Some((carried, ideal)), Some(deadline)) if catchup_enabled && carried == deadline && ideal <= deadline => Some(ideal),
-        _ => None,
-    };
+    let mut ideal_next: Option<Instant> =
+        match (s.interp_catchup_carry.take(), s.interp_present_deadline) {
+            (Some((carried, ideal)), Some(deadline))
+                if catchup_enabled && carried == deadline && ideal <= deadline =>
+            {
+                Some(ideal)
+            }
+            _ => None,
+        };
     let mut catchup_recovered = Duration::ZERO;
     let mut catchup_slots = 0usize;
     let mut late_slots = 0usize;
+    // v1013: refresh-capped selection. Slot k (1-based phase) is due at
+    // cap_base + (k-1)*step on a content-locked timeline. A slot is skipped
+    // when the next slot is already due, so a blocking (V-Sync) present only
+    // ever shows the newest frame instead of stretching the pair.
+    let cap_eligible =
+        use_output_clock && !s.flow_output_cadence.fractional_onnx && vsync_cap_select_enabled();
+    let cap_select = cap_eligible && s.vsync_cap_active;
+    let cap_base = {
+        let now = Instant::now();
+        let content = Duration::from_secs_f64(content_dt);
+        match s.interp_present_deadline {
+            Some(b) if cap_select && b + content >= now && b <= now + content * 2 => b,
+            _ => now,
+        }
+    };
+    let cap_slot_time = |k: usize| cap_base + output_step.mul_f64(k.saturating_sub(1) as f64);
+    let cap_phase = |i: usize| -> usize {
+        pending
+            .mid_ts
+            .get(i)
+            .copied()
+            .map(|t| drba_phase_slot(t, pending.factor))
+            .unwrap_or(i + 1)
+    };
+    let mut cap_skipped = 0usize;
     let mut fail: Option<String> = None;
     let mut interp_run_ms = 0.0f64;
     let mut backend_pack_ms = 0.0f64;
@@ -19040,27 +20425,55 @@ fn drain_pending_interp_neoamd_stream(
     let mut shared_mid_frames = 0usize;
     let mut prefetched_phases = 0usize;
     let cpu_prefetch_enabled = std::env::var("CHIDESCALER_INTERP_CPU_PREFETCH")
-        .ok().as_deref() != Some("off");
+        .ok()
+        .as_deref()
+        != Some("off");
     let recv_started = Instant::now();
     let mids_started = Instant::now();
+    // v1009: shared-output permits whose GL read fence has not been checked yet.
+    let defer_reads = interp_deferred_read_permits_enabled();
+    let mut deferred_reads: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
 
     for expected_idx in 0..pending.count {
         let worker_wait_started = Instant::now();
+        // v1009: return permits whose conversion already retired; if the next
+        // result is not ready yet the worker may be waiting for them, so retire
+        // all of them (blocking, the original v816 wait) before blocking on it.
+        if !deferred_reads.is_empty() {
+            let ready_now = s
+                .interp_worker
+                .as_ref()
+                .is_some_and(|worker| worker.res_ready());
+            if let Err(error) =
+                retire_deferred_read_permits(gc, s, &pending, &mut deferred_reads, !ready_now, 0)
+            {
+                fail = Some(error);
+                break;
+            }
+        }
         let result = match s.interp_worker.as_ref() {
-            Some(worker) => match worker.res_rx.recv_timeout(if neoarc_initial_pair&&expected_idx==0{Duration::from_secs(10)}else{Duration::from_millis(400)}) {
-                Ok(result) => result,
-                Err(_) => {
-                    fail = Some(format!(
-                        "{backend} cooperative slot timeout: pair={} slot={}/{}",
-                        pending.pair_id,
-                        expected_idx + 1,
-                        pending.count
-                    ));
-                    break;
+            Some(worker) => {
+                match worker.recv_result_timeout(if neoarc_initial_pair && expected_idx == 0 {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(400)
+                }) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        fail = Some(format!(
+                            "{backend} cooperative slot timeout: pair={} slot={}/{}",
+                            pending.pair_id,
+                            expected_idx + 1,
+                            pending.count
+                        ));
+                        break;
+                    }
                 }
-            },
+            }
             None => {
-                fail = Some(format!("{backend} cooperative interpolation worker disappeared"));
+                fail = Some(format!(
+                    "{backend} cooperative interpolation worker disappeared"
+                ));
                 break;
             }
         };
@@ -19098,7 +20511,10 @@ fn drain_pending_interp_neoamd_stream(
         // next inference output. Shared buffers and ONNX post stages stay serialized.
         let permit_after_upload = pending.neoarc_stream_slots
             && matches!(&payload, InterpPayload::Cpu(..))
-            && s.chain.stages.iter().skip(pending.chain_start_index)
+            && s.chain
+                .stages
+                .iter()
+                .skip(pending.chain_start_index)
                 .all(|stage| matches!(stage, crate::render::chain::Stage::Glsl { .. }))
             && expected_idx + 1 < pending.count;
         let permit_before_wait = permit_after_upload && cpu_prefetch_enabled;
@@ -19108,7 +20524,35 @@ fn drain_pending_interp_neoamd_stream(
                 prefetched_phases += 1;
             }
         }
-        if use_output_clock {
+        if cap_select {
+            let next_k = if expected_idx + 1 < pending.count {
+                Some(cap_phase(expected_idx + 1))
+            } else if pending.present_real {
+                Some(pending.factor.max(2) as usize)
+            } else {
+                None
+            };
+            let now = Instant::now();
+            if next_k.is_some_and(|k| now + Duration::from_micros(500) >= cap_slot_time(k)) {
+                let is_shared = matches!(&payload, InterpPayload::NeoAmdShared(_));
+                drop(payload);
+                cap_skipped += 1;
+                if !permit_before_wait && (is_shared || expected_idx + 1 < pending.count) {
+                    if let Some(worker) = s.interp_worker.as_ref() {
+                        worker.permit_next_slot(pending.pair_id);
+                    }
+                }
+                continue;
+            }
+            let target = cap_slot_time(cap_phase(expected_idx));
+            if now < target {
+                let pace_wait_started = Instant::now();
+                let overshoot_ms = wait_until_interp_slot_precise(overlay, target);
+                slot_wait_overshoot_max_ms = slot_wait_overshoot_max_ms.max(overshoot_ms);
+                slot_pace_wait_ms += pace_wait_started.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        if use_output_clock && !cap_select {
             let pace_wait_started = Instant::now();
             let current_phase_slot = pending
                 .mid_ts
@@ -19147,7 +20591,15 @@ fn drain_pending_interp_neoamd_stream(
         // Anchor the next slot at the start of this present, not after the
         // upload/post/present work returns.  v780 added that work to every
         // interval, so the error accumulated with x3/x4/x5.
-        if let Some(deadline)=wait_fractional_start(&mut s.flow_output_cadence,overlay,content_dt,pending.mid_ts[expected_idx]){next_deadline=deadline;ideal_next=None;}
+        if let Some(deadline) = wait_fractional_start(
+            &mut s.flow_output_cadence,
+            overlay,
+            content_dt,
+            pending.mid_ts[expected_idx],
+        ) {
+            next_deadline = deadline;
+            ideal_next = None;
+        }
         let slot_scheduled = ideal_next.unwrap_or(next_deadline).min(next_deadline);
         let slot_anchor = Instant::now();
         let t0 = slot_anchor;
@@ -19158,16 +20610,22 @@ fn drain_pending_interp_neoamd_stream(
                 host_mid_frames += 1;
                 host_mid_bytes += mid.len();
                 if pending.neoarc_stream_slots
-                    && std::env::var("CHIDESCALER_NEOARC_UPLOAD_RING").ok().as_deref() == Some("on") {
+                    && std::env::var("CHIDESCALER_NEOARC_UPLOAD_RING")
+                        .ok()
+                        .as_deref()
+                        == Some("on")
+                {
                     gc.upload_rgb8_interp_ring(mw, mh, &mid)
                         .unwrap_or_else(|_| gc.upload_rgb8(mw, mh, &mid))
                 } else {
                     gc.upload_rgb8(mw, mh, &mid)
                 }
-            },
+            }
             InterpPayload::NeoAmdShared(mut shared) => {
                 shared_mid_frames += 1;
                 if !gc.has_external_import(shared.key) {
+                    retire_stale_neoamd_interp_imports(gc, s, shared.size);
+                    s.neoamd_interp_imports.push((shared.key, shared.size));
                     let handle = shared.take_handle();
                     if let Err(error) = gc.import_external_d3d12_buffer(
                         shared.key,
@@ -19265,7 +20723,9 @@ fn drain_pending_interp_neoamd_stream(
         }
         slot_present_work_ms += slot_anchor.elapsed().as_secs_f64() * 1000.0;
         slot_present_count += 1;
-        if use_output_clock {
+        if use_output_clock && cap_select {
+            // v1013: content-locked timeline; no re-anchor on blocking presents.
+        } else if use_output_clock {
             let (deadline, ideal, recovered) = interp_catchup_next_deadline(
                 slot_scheduled,
                 slot_anchor,
@@ -19292,6 +20752,20 @@ fn drain_pending_interp_neoamd_stream(
             let target = (content_dt * phase).min(0.08);
             wait_until_with_pump(overlay, tick_t0 + Duration::from_secs_f64(target));
         }
+        if defer_reads && !permit_after_upload {
+            if let Some(key) = neoamd_shared_read_key {
+                // v1009: keep at most two presented shared outputs un-retired;
+                // the permit is still sent only after its GL read fence.
+                deferred_reads.push_back(key);
+                if let Err(error) =
+                    retire_deferred_read_permits(gc, s, &pending, &mut deferred_reads, false, 2)
+                {
+                    fail = Some(error);
+                    break;
+                }
+                continue;
+            }
+        }
         if let Some(key) = neoamd_shared_read_key {
             if let Err(error) = gc.wait_external_buffer_idle(key) {
                 fail = Some(format!(
@@ -19301,9 +20775,20 @@ fn drain_pending_interp_neoamd_stream(
             }
         }
         if !permit_after_upload
-            && (neoamd_shared_read_key.is_some() || expected_idx + 1 < pending.count) {
+            && (neoamd_shared_read_key.is_some() || expected_idx + 1 < pending.count)
+        {
             if let Some(worker) = s.interp_worker.as_ref() {
                 worker.permit_next_slot(pending.pair_id);
+            }
+        }
+    }
+    // v1009: the pair is over; retire every deferred permit exactly as v1008 did.
+    if !deferred_reads.is_empty() {
+        if let Err(error) =
+            retire_deferred_read_permits(gc, s, &pending, &mut deferred_reads, true, 0)
+        {
+            if fail.is_none() {
+                fail = Some(error);
             }
         }
     }
@@ -19313,7 +20798,16 @@ fn drain_pending_interp_neoamd_stream(
     let real_started = Instant::now();
     let mut presented_real_count = 0usize;
     if pending.present_real {
-        if use_output_clock {
+        if cap_select {
+            let target = cap_slot_time(pending.factor.max(2) as usize);
+            let now = Instant::now();
+            if now < target {
+                let pace_wait_started = Instant::now();
+                let overshoot_ms = wait_until_interp_slot_precise(overlay, target);
+                slot_wait_overshoot_max_ms = slot_wait_overshoot_max_ms.max(overshoot_ms);
+                slot_pace_wait_ms += pace_wait_started.elapsed().as_secs_f64() * 1000.0;
+            }
+        } else if use_output_clock {
             let pace_wait_started = Instant::now();
             if pending.count > 0 {
                 let last_phase_slot = pending
@@ -19384,7 +20878,9 @@ fn drain_pending_interp_neoamd_stream(
         }
         slot_present_work_ms += slot_anchor.elapsed().as_secs_f64() * 1000.0;
         slot_present_count += 1;
-        if use_output_clock {
+        if use_output_clock && cap_select {
+            // v1013: content-locked timeline.
+        } else if use_output_clock {
             let (deadline, ideal, recovered) = interp_catchup_next_deadline(
                 real_scheduled,
                 slot_anchor,
@@ -19403,9 +20899,75 @@ fn drain_pending_interp_neoamd_stream(
             ideal_next = Some(ideal);
         }
     }
+    if cap_select {
+        let end_k = if pending.present_real {
+            pending.factor.max(2) as usize
+        } else {
+            pending
+                .count
+                .checked_sub(1)
+                .map(|i| cap_phase(i))
+                .unwrap_or(1)
+        };
+        next_deadline = cap_slot_time(end_k) + output_step;
+        ideal_next = None;
+    }
     s.interp_present_deadline = use_output_clock.then_some(next_deadline);
-    s.interp_catchup_carry = if catchup_enabled && fail.is_none() {
-        ideal_next.filter(|ideal| *ideal < next_deadline).map(|ideal| (next_deadline, ideal))
+    if cap_eligible && fail.is_none() {
+        if let Some(refresh_ms) = s
+            .monitor_refresh_hz
+            .filter(|hz| hz.is_finite() && (20.0..=1000.0).contains(hz))
+            .map(|hz| 1000.0 / hz)
+        {
+            s.vsync_cap_sum_ms += slot_present_work_ms;
+            s.vsync_cap_n += slot_present_count;
+            s.vsync_cap_skipped += cap_skipped;
+            let window = *s.vsync_cap_window.get_or_insert_with(Instant::now);
+            if window.elapsed() >= Duration::from_millis(500) && s.vsync_cap_n >= 8 {
+                let mean = s.vsync_cap_sum_ms / s.vsync_cap_n as f64;
+                let step_ms = output_period_s * 1000.0;
+                if !s.vsync_cap_active && mean >= refresh_ms * 0.75 && step_ms < refresh_ms * 0.6 {
+                    s.vsync_cap_active = true;
+                    log::info!(
+                        "vsync-cap-select: active=true mean_present_block_ms={:.2} refresh_ms={:.2} output_step_ms={:.2} presents={} action=newest-due-slot-per-refresh",
+                        mean,
+                        refresh_ms,
+                        step_ms,
+                        s.vsync_cap_n
+                    );
+                } else if s.vsync_cap_active
+                    && (mean < refresh_ms * 0.25 || step_ms >= refresh_ms * 0.95)
+                {
+                    s.vsync_cap_active = false;
+                    log::info!(
+                        "vsync-cap-select: active=false mean_present_block_ms={:.2} refresh_ms={:.2} output_step_ms={:.2} presents={} action=present-every-slot",
+                        mean,
+                        refresh_ms,
+                        step_ms,
+                        s.vsync_cap_n
+                    );
+                } else if s.vsync_cap_active
+                    && s.last_neoflow_log.elapsed() >= Duration::from_secs(1)
+                {
+                    log::info!(
+                        "vsync-cap-select-stats: mean_present_block_ms={:.2} refresh_ms={:.2} presents={} skipped={}",
+                        mean,
+                        refresh_ms,
+                        s.vsync_cap_n,
+                        s.vsync_cap_skipped
+                    );
+                }
+                s.vsync_cap_sum_ms = 0.0;
+                s.vsync_cap_n = 0;
+                s.vsync_cap_skipped = 0;
+                s.vsync_cap_window = Some(Instant::now());
+            }
+        }
+    }
+    s.interp_catchup_carry = if catchup_enabled && !cap_select && fail.is_none() {
+        ideal_next
+            .filter(|ideal| *ideal < next_deadline)
+            .map(|ideal| (next_deadline, ideal))
     } else {
         None
     };
@@ -19422,9 +20984,19 @@ fn drain_pending_interp_neoamd_stream(
         metrics.probe(&pending.interp_name, "onnx", interp_run_ms);
     }
     if let Some(msg) = &fail {
-        log::warn!("interp-cooperative-failure: backend={} pair={} input={}x{} count={} reason={}",
-            if pending.neoarc_stream_slots {"NeoARC"} else {"NeoAMD"},
-            pending.pair_id, pending.real.w, pending.real.h, pending.count, msg);
+        log::warn!(
+            "interp-cooperative-failure: backend={} pair={} input={}x{} count={} reason={}",
+            if pending.neoarc_stream_slots {
+                "NeoARC"
+            } else {
+                "NeoAMD"
+            },
+            pending.pair_id,
+            pending.real.w,
+            pending.real.h,
+            pending.count,
+            msg
+        );
         let message = format!("補間: {msg}");
         let mut state = status.lock().unwrap();
         if !state.chain_errors.contains(&message) {
@@ -19435,8 +21007,8 @@ fn drain_pending_interp_neoamd_stream(
     let presented_total = presented_mid_count + presented_real_count;
     let present_order_ok = fail.is_none()
         && mids_ok == pending.count
-        && presented_mid_count == pending.count
-        && presented_total == expected_total;
+        && presented_mid_count + cap_skipped == pending.count
+        && presented_total + cap_skipped == expected_total;
     if s.last_neoflow_log.elapsed() >= Duration::from_secs(1) {
         let source_fps = 1.0 / content_dt.max(1.0 / 240.0);
         let requested_output_fps = 1.0 / output_period_s.max(1.0 / 1000.0);
@@ -19509,10 +21081,19 @@ fn drain_pending_interp_neoamd_stream(
         }
         log::info!(
             "pixel-transfer-audit: scope=cooperative-pair pair={} model='{}' capture_storage=host host_mid_frames={} host_mid_bytes={} shared_mid_frames={} host_real_bytes={} upload_submit_ms={:.3} render_present_ms={:.3} prefetched_phases={} gpu_resident_end_to_end=false timing=cpu-wall overlap_with_inference=true",
-            pending.pair_id, pending.interp_name, host_mid_frames, host_mid_bytes,
+            pending.pair_id,
+            pending.interp_name,
+            host_mid_frames,
+            host_mid_bytes,
             shared_mid_frames,
-            if pending.present_real { pending.real.data.len() } else { 0 },
-            slot_upload_ms, slot_render_present_ms, prefetched_phases,
+            if pending.present_real {
+                pending.real.data.len()
+            } else {
+                0
+            },
+            slot_upload_ms,
+            slot_render_present_ms,
+            prefetched_phases,
         );
         s.last_neoflow_log = Instant::now();
     }
@@ -19532,7 +21113,7 @@ fn drain_pending_interp(
     tick_t0: Instant,
     downscaler: crate::render::scaler::Kernel,
 ) -> bool {
-    let use_output_clock=s.smooth_pacing||s.flow_output_cadence.fractional_onnx;
+    let use_output_clock = s.smooth_pacing || s.flow_output_cadence.fractional_onnx;
     let Some(pending) = s.interp_pending.take() else {
         return true;
     };
@@ -19565,14 +21146,15 @@ fn drain_pending_interp(
     let mut interp_output_ms = 0.0f64;
     if let Some(worker) = s.interp_worker.as_ref() {
         for _ in 0..pending.count {
-            let timeout = if pending.neoarc_stream_slots && !worker.neoarc_ready.load(Ordering::Acquire) {
-                Duration::from_secs(10)
-            } else if first_pair_after_reset {
-                Duration::from_millis(1500)
-            } else {
-                Duration::from_millis(400)
-            };
-            match worker.res_rx.recv_timeout(timeout) {
+            let timeout =
+                if pending.neoarc_stream_slots && !worker.neoarc_ready.load(Ordering::Acquire) {
+                    Duration::from_secs(10)
+                } else if first_pair_after_reset {
+                    Duration::from_millis(1500)
+                } else {
+                    Duration::from_millis(400)
+                };
+            match worker.recv_result_timeout(timeout) {
                 Ok(res) => {
                     if res.pair_id != pending.pair_id
                         || res.idx >= pending.count
@@ -19656,7 +21238,9 @@ fn drain_pending_interp(
     // once to `now` instead of trying to catch up with back-to-back presents.
     // When work is on time, planned slots remain exact (20.83/13.89/10.42/8.33
     // ms) without adding rendering time to every interval.
-    if let Some(&phase)=pending.mid_ts.first(){wait_fractional_start(&mut s.flow_output_cadence,overlay,content_dt,phase);}
+    if let Some(&phase) = pending.mid_ts.first() {
+        wait_fractional_start(&mut s.flow_output_cadence, overlay, content_dt, phase);
+    }
     let pair_clock_now = Instant::now();
     let exact_multiplier_period = output_period_s * n.max(1) as f64;
     let neoamd_continuous_slot_pacing = use_output_clock
@@ -19665,8 +21249,7 @@ fn drain_pending_interp(
         && (exact_multiplier_period - content_dt).abs() <= (output_period_s * 0.15).max(0.000_25);
     let cpu_visible_rife_reanchor = use_output_clock
         && !pending.is_drba
-        && (pending.interp_name.contains("DirectML")
-            || pending.interp_name.contains("NeoARC"));
+        && (pending.interp_name.contains("DirectML") || pending.interp_name.contains("NeoARC"));
     let mut deadline_miss_count = 0u32;
     let mut pair_next_deadline = if use_output_clock {
         s.interp_present_deadline.unwrap_or(pair_clock_now)
@@ -20113,7 +21696,10 @@ fn drain_pending_interp(
     s.interp_present_deadline = (use_output_clock && !dml_native_cadence && !dml_drba_ordered_grid)
         .then_some(pair_next_deadline);
     if s.last_neoflow_log.elapsed() >= Duration::from_secs(1) {
-        let pair_presented_actual = status.lock().unwrap().presented
+        let pair_presented_actual = status
+            .lock()
+            .unwrap()
+            .presented
             .saturating_sub(pair_presented_before);
         let source_fps = 1.0 / content_dt.max(1.0 / 240.0);
         let requested_output_fps = 1.0 / output_step.as_secs_f64().max(1.0 / 1000.0);
@@ -20330,9 +21916,11 @@ fn keep_display_hz_base(s: &Session, keep: &mut Vec<GpuTex>) {
 
 /// v957: keep live interpolation textures out of the pool (default on).
 fn interp_live_keep_enabled() -> bool {
-    std::env::var("CHIDESCALER_INTERP_LIVE_KEEP").ok().as_deref() != Some("off")
+    std::env::var("CHIDESCALER_INTERP_LIVE_KEEP")
+        .ok()
+        .as_deref()
+        != Some("off")
 }
-
 
 fn process_and_present(
     gc: &mut GlContext,
@@ -20442,12 +22030,25 @@ fn process_and_present_from_impl(
     preprocessed_chain_ms: f64,
     chain_frame_tick: bool,
 ) {
-    let intel_early_prepare=std::mem::take(&mut s.intel_early_present_prepare);
-    if let Some(timing)=s.interp_timing.as_mut(){timing.poll();}
-    let gpu_timing_sample=if intel_early_prepare>=2&&crate::logging::diagnostics_enabled()
-        &&std::env::var("CHIDESCALER_INTERP_GPU_TIMING").ok().as_deref()==Some("on"){
-        s.interp_timing.get_or_insert_with(||crate::render::interp_timing::AsyncInterpTiming::new(gc.gl.clone())).begin(s.frame.seq,chain_start_index)
-    }else{None};
+    let intel_early_prepare = std::mem::take(&mut s.intel_early_present_prepare);
+    if let Some(timing) = s.interp_timing.as_mut() {
+        timing.poll();
+    }
+    let gpu_timing_sample = if intel_early_prepare >= 2
+        && crate::logging::diagnostics_enabled()
+        && std::env::var("CHIDESCALER_INTERP_GPU_TIMING")
+            .ok()
+            .as_deref()
+            == Some("on")
+    {
+        s.interp_timing
+            .get_or_insert_with(|| {
+                crate::render::interp_timing::AsyncInterpTiming::new(gc.gl.clone())
+            })
+            .begin(s.frame.seq, chain_start_index)
+    } else {
+        None
+    };
     // `process_from()` clears chain_reprocess_pending after a successful chain
     // run. Remember whether this present came from an explicit filter edit so
     // we can synchronously commit that one frame to DWM below.
@@ -20475,8 +22076,10 @@ fn process_and_present_from_impl(
         && s.glsl_guard.mode != GlslGuardMode::Off
         && !s.glsl_resolution_recheck_active
         && crate::input::main_gui_has_native_cursor_ownership();
-    let interactive_pause=s.glsl_guard.pause_for_gui(gui_hold_requested,Instant::now());
-    let gui_progress_admitted=gui_hold_requested&&!interactive_pause;
+    let interactive_pause = s
+        .glsl_guard
+        .pause_for_gui(gui_hold_requested, Instant::now());
+    let gui_progress_admitted = gui_hold_requested && !interactive_pause;
     let auto_stop_hold = s.load_detection
         && guard_can_hold
         && !s.glsl_resolution_recheck_active
@@ -20605,11 +22208,14 @@ fn process_and_present_from_impl(
                             })
                             .and_then(|(layout, _)| {
                                 crate::render::mvutensils_neo::PortableBackendLibrary::load(&layout)
-                                    .and_then(|library| library.create_session(&layout, &runtime_options))
+                                    .and_then(|library| {
+                                        library.create_session(&layout, &runtime_options)
+                                    })
                             });
                         match created {
                             Ok(runtime) => {
-                                let variant = runtime.variant().unwrap_or_else(|| "unknown".to_string());
+                                let variant =
+                                    runtime.variant().unwrap_or_else(|| "unknown".to_string());
                                 log::info!(
                                     "MVUtensils-Neo runtime active: stage={} radius={} internal_precision={}bit analysis_precision={}bit cpu_pipeline={} highres_fast={} variant={}",
                                     stage_index,
@@ -20637,7 +22243,8 @@ fn process_and_present_from_impl(
                         // reports the true cost and makes cross-API stalls
                         // obvious instead of hiding them outside stage stats.
                         let stage_started = Instant::now();
-                        let cached_cpu = s.chain.mvutensils_cpu_boundary(width as i32, height as i32);
+                        let cached_cpu =
+                            s.chain.mvutensils_cpu_boundary(width as i32, height as i32);
                         let downloaded;
                         let rgba: &[u8] = if let Some(bytes) = cached_cpu {
                             bytes
@@ -20676,7 +22283,11 @@ fn process_and_present_from_impl(
                                     profile.mvtools_ms,
                                     profile.convert_out_ms,
                                     profile.total_ms,
-                                    if used_cached_cpu { "cpu-direct" } else { "gl-readback" },
+                                    if used_cached_cpu {
+                                        "cpu-direct"
+                                    } else {
+                                        "gl-readback"
+                                    },
                                     runtime_options.degrain.async_pipeline
                                 );
                             }
@@ -20698,7 +22309,9 @@ fn process_and_present_from_impl(
                                     let stage_ms = if runtime_options.degrain.async_pipeline {
                                         backend_profile
                                             .map(|profile| profile.total_ms + upload_ms)
-                                            .unwrap_or_else(|| stage_started.elapsed().as_secs_f64() * 1000.0)
+                                            .unwrap_or_else(|| {
+                                                stage_started.elapsed().as_secs_f64() * 1000.0
+                                            })
                                     } else {
                                         stage_started.elapsed().as_secs_f64() * 1000.0
                                     };
@@ -20827,8 +22440,12 @@ fn process_and_present_from_impl(
     match result {
         Ok(chain_tex) => {
             s.chain_reprocess_pending = false;
-            if stats && !chain_already_processed && s.chain.has_interp() && chain_start_index > 0
-                && (s.frame.seq<4||s.frame.seq%120==0) {
+            if stats
+                && !chain_already_processed
+                && s.chain.has_interp()
+                && chain_start_index > 0
+                && (s.frame.seq < 4 || s.frame.seq % 120 == 0)
+            {
                 let post_stages = s
                     .chain
                     .stages
@@ -20994,21 +22611,53 @@ fn process_and_present_from_impl(
             // The last draw to the actual WGL back buffer must also finish
             // before handing GPU time to the next inference. Swap alone remains
             // at the original deadline. Preserve all ordinary/DisplayHz paths.
-            let prepared_back_buffer = if intel_early_prepare>=2 && (chain_frame_tick || intel_early_prepare==4) && !s.chain.has_display_hz() {
-                match overlay.prepare_back_buffer(gc,final_tex) {
-                    Ok(())=>true,
-                    Err(error)=>{log::warn!("interp-early-back-buffer: fallback error={error:#}");false}
+            let prepared_back_buffer = if intel_early_prepare >= 2
+                && (chain_frame_tick || intel_early_prepare == 4)
+                && !s.chain.has_display_hz()
+            {
+                match overlay.prepare_back_buffer(gc, final_tex) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log::warn!("interp-early-back-buffer: fallback error={error:#}");
+                        false
+                    }
                 }
-            }else{false};
-            if let Some(id)=gpu_timing_sample{if let Some(timing)=s.interp_timing.as_mut(){timing.end(id,prepared_back_buffer);}}
-            let post_ready_started=Instant::now();
-            if intel_early_prepare==2{gc.finish();}else if intel_early_prepare>0{unsafe{gc.gl.flush();}}
-            s.last_interp_post_ready_ms=if intel_early_prepare==2{post_ready_started.elapsed().as_secs_f64()*1000.}else{0.};
-            if intel_early_prepare==2&&(s.frame.seq<4||s.frame.seq%120==0){
-                log::debug!("interp-post-gpu-ready: seq={} suffix_start={} ready_wait_ms={:.3} next_provider_permit=after-ready final_deadline_preserved=true",s.frame.seq,chain_start_index,s.last_interp_post_ready_ms);
+            } else {
+                false
+            };
+            if let Some(id) = gpu_timing_sample {
+                if let Some(timing) = s.interp_timing.as_mut() {
+                    timing.end(id, prepared_back_buffer);
+                }
             }
-            if prepared_back_buffer&&(s.frame.seq<4||s.frame.seq%120==0){
-                log::debug!("interp-back-buffer-early-submit: seq={} mode={} final_draw=before-deadline next_permit=after-final-draw gpu_ready_confirmed={}",s.frame.seq,intel_early_prepare,intel_early_prepare==2);
+            let post_ready_started = Instant::now();
+            if intel_early_prepare == 2 {
+                gc.finish();
+            } else if intel_early_prepare > 0 {
+                unsafe {
+                    gc.gl.flush();
+                }
+            }
+            s.last_interp_post_ready_ms = if intel_early_prepare == 2 {
+                post_ready_started.elapsed().as_secs_f64() * 1000.
+            } else {
+                0.
+            };
+            if intel_early_prepare == 2 && (s.frame.seq < 4 || s.frame.seq % 120 == 0) {
+                log::debug!(
+                    "interp-post-gpu-ready: seq={} suffix_start={} ready_wait_ms={:.3} next_provider_permit=after-ready final_deadline_preserved=true",
+                    s.frame.seq,
+                    chain_start_index,
+                    s.last_interp_post_ready_ms
+                );
+            }
+            if prepared_back_buffer && (s.frame.seq < 4 || s.frame.seq % 120 == 0) {
+                log::debug!(
+                    "interp-back-buffer-early-submit: seq={} mode={} final_draw=before-deadline next_permit=after-final-draw gpu_ready_confirmed={}",
+                    s.frame.seq,
+                    intel_early_prepare,
+                    intel_early_prepare == 2
+                );
             }
             release_gpu_interp_permit_after_post_submit(s);
             let compute_elapsed = t0.elapsed();
@@ -21032,8 +22681,10 @@ fn process_and_present_from_impl(
             // Fractional ONNX owns this clock. Preparation may begin early,
             // but variable post work must never turn the lead into an early
             // submit. Honor its exact deadline at the final presentation edge.
-            if let Some(deadline)=s.flow_output_cadence.fractional_submit_deadline.take(){
-                if s.flow_output_cadence.fractional_onnx&&!s.chain.has_display_hz(){s.paced_present_deadline=Some(deadline);}
+            if let Some(deadline) = s.flow_output_cadence.fractional_submit_deadline.take() {
+                if s.flow_output_cadence.fractional_onnx && !s.chain.has_display_hz() {
+                    s.paced_present_deadline = Some(deadline);
+                }
             }
             let pacer_wait_started = Instant::now();
             if let Some(deadline) = s.paced_present_deadline.take() {
@@ -21045,7 +22696,11 @@ fn process_and_present_from_impl(
                 );
             }
             s.last_pacer_wait_ms = pacer_wait_started.elapsed().as_secs_f64() * 1000.0;
-            if let Some(id)=gpu_timing_sample{if let Some(timing)=s.interp_timing.as_mut(){timing.observe_swap(id);}}
+            if let Some(id) = gpu_timing_sample {
+                if let Some(timing) = s.interp_timing.as_mut() {
+                    timing.observe_swap(id);
+                }
+            }
             let present_call_started = Instant::now();
             s.last_present_started = present_call_started;
             // v956: honest FPS. Two presents inside one display refresh can
@@ -21056,7 +22711,9 @@ fn process_and_present_from_impl(
             // shown FPS down to ~50/60 until the next restart. Two presents
             // further apart than one refresh can never share a refresh, so
             // require that physically necessary condition as well.
-            let since_last_present = s.last_present_counted.map(|t| present_call_started.duration_since(t).as_secs_f64());
+            let since_last_present = s
+                .last_present_counted
+                .map(|t| present_call_started.duration_since(t).as_secs_f64());
             s.last_present_counted = Some(present_call_started);
             if let Some((refresh_index, refresh_s)) = dwm_refresh_index() {
                 let close_enough = since_last_present.map_or(false, |dt| dt < refresh_s * 0.9);
@@ -21064,13 +22721,23 @@ fn process_and_present_from_impl(
                     metrics.present_hidden();
                     s.present_hidden_total = s.present_hidden_total.saturating_add(1);
                     if s.present_hidden_total <= 3 || s.present_hidden_total % 600 == 0 {
-                        log::info!("present-refresh-collision: total={} refresh_index={} action=count-as-dropped", s.present_hidden_total, refresh_index);
+                        log::info!(
+                            "present-refresh-collision: total={} refresh_index={} action=count-as-dropped",
+                            s.present_hidden_total,
+                            refresh_index
+                        );
                     }
                 }
                 s.last_present_refresh = Some(refresh_index);
             }
-            if s.flow_output_cadence.fractional_onnx{s.flow_output_cadence.last_present_started=Some(present_call_started);}
-            let present_result = if prepared_back_buffer { overlay.swap_prepared_back_buffer() } else { overlay.present_with_swap_timing(gc, final_tex) };
+            if s.flow_output_cadence.fractional_onnx {
+                s.flow_output_cadence.last_present_started = Some(present_call_started);
+            }
+            let present_result = if prepared_back_buffer {
+                overlay.swap_prepared_back_buffer()
+            } else {
+                overlay.present_with_swap_timing(gc, final_tex)
+            };
             s.last_present_call_ms = present_call_started.elapsed().as_secs_f64() * 1000.0;
             // v992: keep at most one presented frame queued on the GL context.
             // Every GL->OpenCL handoff (NeoArc interpolation input) drains the
@@ -21389,7 +23056,10 @@ fn process_and_present_from_impl(
                     // (CHIDESCALER_NEOARC_REVEAL_HOLD=on) at the user's request.
                     if reveal_ready
                         && s.hide_source_pending
-                        && std::env::var("CHIDESCALER_NEOARC_REVEAL_HOLD").ok().as_deref() == Some("on")
+                        && std::env::var("CHIDESCALER_NEOARC_REVEAL_HOLD")
+                            .ok()
+                            .as_deref()
+                            == Some("on")
                         && s.chain.neoarc_interp_bridge_pending()
                     {
                         let started = *s.neoarc_reveal_hold_started.get_or_insert_with(|| {
@@ -21815,8 +23485,14 @@ mod tests {
     fn native_24p_capture_is_not_mistaken_for_compositor_repeats() {
         use super::compositor_repeat_interval;
         assert!(compositor_repeat_interval(Some(1_000_000), Some(1_333_333)));
-        assert!(!compositor_repeat_interval(Some(1_000_000), Some(1_416_667)));
-        assert!(!compositor_repeat_interval(Some(1_000_000), Some(1_000_000)));
+        assert!(!compositor_repeat_interval(
+            Some(1_000_000),
+            Some(1_416_667)
+        ));
+        assert!(!compositor_repeat_interval(
+            Some(1_000_000),
+            Some(1_000_000)
+        ));
         assert!(!compositor_repeat_interval(None, Some(1_333_333)));
     }
     use super::*;
@@ -21860,10 +23536,16 @@ mod tests {
         assert_eq!(i, t + step);
         assert!(r.is_zero());
         let a = t + Duration::from_micros(100);
-        assert_eq!(interp_catchup_next_deadline(t, a, step, gap, true).0, a + step);
+        assert_eq!(
+            interp_catchup_next_deadline(t, a, step, gap, true).0,
+            a + step
+        );
         // Disabled: always v780.
         let late = t + Duration::from_millis(3);
-        assert_eq!(interp_catchup_next_deadline(t, late, step, gap, false).0, late + step);
+        assert_eq!(
+            interp_catchup_next_deadline(t, late, step, gap, false).0,
+            late + step
+        );
     }
 
     #[test]
@@ -21877,9 +23559,16 @@ mod tests {
                 assert!(gap <= step, "{hz}Hz x{factor}: gap > step");
                 if step >= refresh.mul_f64(0.98) {
                     // Output fits the display: each output keeps its own refresh.
-                    assert!(gap >= refresh.mul_f64(0.95), "{hz}Hz x{factor}: two outputs could share a refresh");
+                    assert!(
+                        gap >= refresh.mul_f64(0.95),
+                        "{hz}Hz x{factor}: two outputs could share a refresh"
+                    );
                 } else {
-                    assert_eq!(gap, step.mul_f64(INTERP_CATCHUP_MIN_RATIO), "{hz}Hz x{factor}");
+                    assert_eq!(
+                        gap,
+                        step.mul_f64(INTERP_CATCHUP_MIN_RATIO),
+                        "{hz}Hz x{factor}"
+                    );
                 }
                 // Simulate one 4 ms hiccup followed by on-deadline presents over
                 // three pairs: intervals never drop below the gap and the
@@ -21892,17 +23581,23 @@ mod tests {
                 let mut deadline = t0;
                 for _ in 0..slots {
                     if let Some(p) = prev {
-                        assert!(actual.duration_since(p) + Duration::from_nanos(2) >= gap.min(step),
-                            "{hz}Hz x{factor}: interval below gap");
+                        assert!(
+                            actual.duration_since(p) + Duration::from_nanos(2) >= gap.min(step),
+                            "{hz}Hz x{factor}: interval below gap"
+                        );
                     }
-                    let (next, next_ideal, _) = interp_catchup_next_deadline(ideal, actual, step, gap, true);
+                    let (next, next_ideal, _) =
+                        interp_catchup_next_deadline(ideal, actual, step, gap, true);
                     prev = Some(actual);
                     deadline = next;
                     ideal = next_ideal;
                     actual = next;
                 }
                 let v780_end = t0 + Duration::from_millis(4) + step * slots as u32;
-                assert!(deadline <= v780_end + Duration::from_micros(1), "{hz}Hz x{factor}: later than v780");
+                assert!(
+                    deadline <= v780_end + Duration::from_micros(1),
+                    "{hz}Hz x{factor}: later than v780"
+                );
             }
         }
     }
@@ -21920,7 +23615,10 @@ mod tests {
         let mut total_recovered = Duration::ZERO;
         for i in 0..10 {
             if let Some(p) = prev_actual {
-                assert!(actual.duration_since(p) + Duration::from_nanos(1) >= min_gap, "burst at slot {i}");
+                assert!(
+                    actual.duration_since(p) + Duration::from_nanos(1) >= min_gap,
+                    "burst at slot {i}"
+                );
             }
             let (next, next_ideal, recovered) =
                 interp_catchup_next_deadline(ideal, actual, step, min_gap, true);
@@ -21931,11 +23629,20 @@ mod tests {
             actual = next; // present exactly on the deadline
         }
         // After 10 slots the deadline is back on the ideal grid (t0 + 10 steps).
-        assert!(deadline <= t0 + step * 10 + Duration::from_micros(1), "not recovered");
-        assert!(total_recovered >= Duration::from_micros(3400), "recovered {total_recovered:?}");
+        assert!(
+            deadline <= t0 + step * 10 + Duration::from_micros(1),
+            "not recovered"
+        );
+        assert!(
+            total_recovered >= Duration::from_micros(3400),
+            "recovered {total_recovered:?}"
+        );
         // A large hiccup re-anchors instead of compressing many intervals.
         let huge = t0 + step * 4;
-        assert_eq!(interp_catchup_next_deadline(t0, huge, step, min_gap, true).0, huge + step);
+        assert_eq!(
+            interp_catchup_next_deadline(t0, huge, step, min_gap, true).0,
+            huge + step
+        );
     }
 
     #[test]
@@ -22208,31 +23915,83 @@ mod tests {
     }
 
     #[test]
-    fn onnx_x25_grid_is_continuous_and_exactly_sixty_from_24(){
-        let mut cadence=FlowOutputCadence::default();let mut timeline=Vec::new();let mut counts=Vec::new();
-        for pair in 0..120{let phases=onnx_interpolation_phases(INTERP_25_CODE,2.5,false,&mut cadence);counts.push(phases.len());for phase in phases{timeline.push(pair as f64+phase as f64);}}
-        assert_eq!(timeline.len(),300);assert_eq!(&counts[..4],&[3,2,3,2]);
-        for window in timeline.windows(2){assert!((window[1]-window[0]-0.4).abs()<1e-6);assert!(((window[1]-window[0])/24.-1./60.).abs()<1e-7);}
-        assert_eq!(onnx_interpolation_phases(3,2.5,false,&mut cadence),vec![1./3.,2./3.,1.]);
-        assert_eq!(onnx_interpolation_phases(2,2.,false,&mut cadence),vec![0.5,1.]);
+    fn onnx_x25_grid_is_continuous_and_exactly_sixty_from_24() {
+        let mut cadence = FlowOutputCadence::default();
+        let mut timeline = Vec::new();
+        let mut counts = Vec::new();
+        for pair in 0..120 {
+            let phases = onnx_interpolation_phases(INTERP_25_CODE, 2.5, false, &mut cadence);
+            counts.push(phases.len());
+            for phase in phases {
+                timeline.push(pair as f64 + phase as f64);
+            }
+        }
+        assert_eq!(timeline.len(), 300);
+        assert_eq!(&counts[..4], &[3, 2, 3, 2]);
+        for window in timeline.windows(2) {
+            assert!((window[1] - window[0] - 0.4).abs() < 1e-6);
+            assert!(((window[1] - window[0]) / 24. - 1. / 60.).abs() < 1e-7);
+        }
+        assert_eq!(
+            onnx_interpolation_phases(3, 2.5, false, &mut cadence),
+            vec![1. / 3., 2. / 3., 1.]
+        );
+        assert_eq!(
+            onnx_interpolation_phases(2, 2., false, &mut cadence),
+            vec![0.5, 1.]
+        );
     }
     #[test]
-    fn onnx_x25_start_guard_is_once_and_covers_causal_source_arrival(){
-        let mut cadence=FlowOutputCadence::default();let phases=cadence.onnx_fractional_phases(2.5);let now=Instant::now();let period=1./24.;let first=phases[0];let deadline=cadence.fractional_start(now,period,first).unwrap();assert!((deadline.duration_since(now).as_secs_f64()-period*first as f64).abs()<1e-8);assert!(cadence.fractional_start(now,period,first).is_none());
-        let inference=0.010;let latency=period+inference;
-        for pair in 0..120{let phases=if pair==0{phases.clone()}else{cadence.onnx_fractional_phases(2.5)};for(index,phase)in phases.iter().enumerate(){let ready=(pair+1)as f64*period+(index+1)as f64*inference;let scheduled=(pair as f64+*phase as f64)*period+latency;assert!(scheduled+1e-8>=ready);}}
-        onnx_interpolation_phases(3,3.,false,&mut cadence);assert!(cadence.fractional_start(now,period,0.333).is_none());
+    fn onnx_x25_start_guard_is_once_and_covers_causal_source_arrival() {
+        let mut cadence = FlowOutputCadence::default();
+        let phases = cadence.onnx_fractional_phases(2.5);
+        let now = Instant::now();
+        let period = 1. / 24.;
+        let first = phases[0];
+        let deadline = cadence.fractional_start(now, period, first).unwrap();
+        assert!((deadline.duration_since(now).as_secs_f64() - period * first as f64).abs() < 1e-8);
+        assert!(cadence.fractional_start(now, period, first).is_none());
+        let inference = 0.010;
+        let latency = period + inference;
+        for pair in 0..120 {
+            let phases = if pair == 0 {
+                phases.clone()
+            } else {
+                cadence.onnx_fractional_phases(2.5)
+            };
+            for (index, phase) in phases.iter().enumerate() {
+                let ready = (pair + 1) as f64 * period + (index + 1) as f64 * inference;
+                let scheduled = (pair as f64 + *phase as f64) * period + latency;
+                assert!(scheduled + 1e-8 >= ready);
+            }
+        }
+        onnx_interpolation_phases(3, 3., false, &mut cadence);
+        assert!(cadence.fractional_start(now, period, 0.333).is_none());
     }
 
     #[test]
-    fn onnx_x25_matches_nearby_monitor_only_in_fractional_mode(){
-        let source=1001./24000.;let ratio=onnx_output_ratio(INTERP_25_CODE,Some(source),Some(60.));assert!((source/ratio-1./60.).abs()<1e-12);
-        assert_eq!(onnx_output_ratio(3,Some(source),Some(60.)),3.);
-        assert_eq!(onnx_output_ratio(INTERP_25_CODE,Some(source),Some(120.)),2.5);
-        let mut cadence=FlowOutputCadence::default();let mut times=Vec::new();
-        for pair in 0..1000{for t in onnx_interpolation_phases(INTERP_25_CODE,ratio,false,&mut cadence){times.push((pair as f64+t as f64)*source);}}
-        assert!((times.len()as f64-1000.*ratio).abs()<=1.);
-        assert!(times.windows(2).all(|w|(w[1]-w[0]-1./60.).abs()<1e-7));
+    fn onnx_x25_matches_nearby_monitor_only_in_fractional_mode() {
+        let source = 1001. / 24000.;
+        let ratio = onnx_output_ratio(INTERP_25_CODE, Some(source), Some(60.));
+        assert!((source / ratio - 1. / 60.).abs() < 1e-12);
+        assert_eq!(onnx_output_ratio(3, Some(source), Some(60.)), 3.);
+        assert_eq!(
+            onnx_output_ratio(INTERP_25_CODE, Some(source), Some(120.)),
+            2.5
+        );
+        let mut cadence = FlowOutputCadence::default();
+        let mut times = Vec::new();
+        for pair in 0..1000 {
+            for t in onnx_interpolation_phases(INTERP_25_CODE, ratio, false, &mut cadence) {
+                times.push((pair as f64 + t as f64) * source);
+            }
+        }
+        assert!((times.len() as f64 - 1000. * ratio).abs() <= 1.);
+        assert!(
+            times
+                .windows(2)
+                .all(|w| (w[1] - w[0] - 1. / 60.).abs() < 1e-7)
+        );
     }
 
     #[test]
@@ -22389,7 +24148,9 @@ mod tests {
         assert_eq!(last, p23);
         // A large change (24 -> 60) is adopted after 6 pairs; a new generation immediately.
         let p60 = 1.0 / 60.0;
-        for _ in 0..5 { assert_eq!(hold_interp_source_period(&mut hold, p60, 1), p23); }
+        for _ in 0..5 {
+            assert_eq!(hold_interp_source_period(&mut hold, p60, 1), p23);
+        }
         assert_eq!(hold_interp_source_period(&mut hold, p60, 1), p60);
         assert_eq!(hold_interp_source_period(&mut hold, p25, 2), p25);
     }
@@ -22427,8 +24188,14 @@ mod tests {
         assert_eq!(refresh_limited_interp_code_core(10, p24, Some(240.0)), 10);
         assert_eq!(refresh_limited_interp_code_core(8, p24, Some(240.0)), 8);
         assert_eq!(refresh_limited_interp_code_core(10, p24, Some(144.0)), 6);
-        assert_eq!(refresh_limited_interp_code_core(10, 1.0 / 25.0, Some(240.0)), 10);
-        assert_eq!(refresh_limited_interp_code_core(INTERP_25_CODE, p24, Some(60.0)), INTERP_25_CODE);
+        assert_eq!(
+            refresh_limited_interp_code_core(10, 1.0 / 25.0, Some(240.0)),
+            10
+        );
+        assert_eq!(
+            refresh_limited_interp_code_core(INTERP_25_CODE, p24, Some(60.0)),
+            INTERP_25_CODE
+        );
         assert_eq!(refresh_limited_interp_code_core(15, p24, None), 15);
     }
 
@@ -22492,12 +24259,27 @@ mod tests {
     }
 
     #[test]
-    fn fractional_exact_lock_removes_startup_residue_without_resetting_display_clock(){
-        let mut c=FlowOutputCadence::default();let now=Instant::now();c.next_present=Some(now);c.next_phase=Some(0.39386892);c.phase_step=1./2.499;
-        assert_eq!(c.onnx_fractional_phases(2.5),vec![0.4,0.8]);assert_eq!(c.next_present,Some(now));
-        let mut total=2;let mut mids=2;for _ in 1..120{let p=c.onnx_fractional_phases(2.5);total+=p.len();mids+=p.iter().filter(|v|**v<1.-1e-5).count();}
-        assert_eq!(total,300);assert_eq!(mids,240);
-        c.next_phase=Some(0.39386892);c.phase_step=1./2.499;c.onnx_fractional_phases(2.4975);assert_ne!(c.next_phase,Some(0.2));
+    fn fractional_exact_lock_removes_startup_residue_without_resetting_display_clock() {
+        let mut c = FlowOutputCadence::default();
+        let now = Instant::now();
+        c.next_present = Some(now);
+        c.next_phase = Some(0.39386892);
+        c.phase_step = 1. / 2.499;
+        assert_eq!(c.onnx_fractional_phases(2.5), vec![0.4, 0.8]);
+        assert_eq!(c.next_present, Some(now));
+        let mut total = 2;
+        let mut mids = 2;
+        for _ in 1..120 {
+            let p = c.onnx_fractional_phases(2.5);
+            total += p.len();
+            mids += p.iter().filter(|v| **v < 1. - 1e-5).count();
+        }
+        assert_eq!(total, 300);
+        assert_eq!(mids, 240);
+        c.next_phase = Some(0.39386892);
+        c.phase_step = 1. / 2.499;
+        c.onnx_fractional_phases(2.4975);
+        assert_ne!(c.next_phase, Some(0.2));
     }
 
     #[test]
@@ -22525,60 +24307,147 @@ mod tests {
         assert_eq!(cadence.onnx_fractional_phases(2.5), vec![0.2, 0.6, 1.0]);
     }
     #[test]
-    fn fractional_large_startup_offset_converges_without_resetting_output_clock(){
-        let base=Instant::now();let mut c=FlowOutputCadence::default();c.next_present=Some(base);c.next_phase=Some(0.1);c.phase_step=1./2.49;
-        c.onnx_fractional_phases(2.5);assert!(c.fractional_exact_correction.abs()>0.01);
-        for _ in 0..52{let old=c.fractional_exact_correction;c.onnx_fractional_phases(2.5);assert!((old-c.fractional_exact_correction).abs()<=0.010000001);}
-        assert_eq!(c.fractional_exact_correction,0.);assert_eq!(c.next_present,Some(base));
-        let mut total=0;let mut mids=0;for _ in 0..120{let p=c.onnx_fractional_phases(2.5);total+=p.len();mids+=p.iter().filter(|v|**v<1.-1e-5).count();}assert_eq!((total,mids),(300,240));
-        c.fractional_exact_correction=0.05;c.onnx_fractional_phases(2.5025);assert_eq!(c.fractional_exact_correction,0.);
+    fn fractional_large_startup_offset_converges_without_resetting_output_clock() {
+        let base = Instant::now();
+        let mut c = FlowOutputCadence::default();
+        c.next_present = Some(base);
+        c.next_phase = Some(0.1);
+        c.phase_step = 1. / 2.49;
+        c.onnx_fractional_phases(2.5);
+        assert!(c.fractional_exact_correction.abs() > 0.01);
+        for _ in 0..52 {
+            let old = c.fractional_exact_correction;
+            c.onnx_fractional_phases(2.5);
+            assert!((old - c.fractional_exact_correction).abs() <= 0.010000001);
+        }
+        assert_eq!(c.fractional_exact_correction, 0.);
+        assert_eq!(c.next_present, Some(base));
+        let mut total = 0;
+        let mut mids = 0;
+        for _ in 0..120 {
+            let p = c.onnx_fractional_phases(2.5);
+            total += p.len();
+            mids += p.iter().filter(|v| **v < 1. - 1e-5).count();
+        }
+        assert_eq!((total, mids), (300, 240));
+        c.fractional_exact_correction = 0.05;
+        c.onnx_fractional_phases(2.5025);
+        assert_eq!(c.fractional_exact_correction, 0.);
     }
 
     #[test]
-    fn fractional_start_from_integer_preserves_causal_guard(){
-        let base=Instant::now();let mut c=FlowOutputCadence::default();c.present_period_s=1./48.;c.last_present_started=Some(base-Duration::from_millis(40));let phases=c.onnx_fractional_phases(2.5);let start=c.fractional_start(base,1./24.,phases[0]).unwrap();
-        assert_eq!(c.reserve_present_deadline(base,1./60.),start);assert!((c.present_period_s-1./60.).abs()<1e-12);
+    fn fractional_start_from_integer_preserves_causal_guard() {
+        let base = Instant::now();
+        let mut c = FlowOutputCadence::default();
+        c.present_period_s = 1. / 48.;
+        c.last_present_started = Some(base - Duration::from_millis(40));
+        let phases = c.onnx_fractional_phases(2.5);
+        let start = c.fractional_start(base, 1. / 24., phases[0]).unwrap();
+        assert_eq!(c.reserve_present_deadline(base, 1. / 60.), start);
+        assert!((c.present_period_s - 1. / 60.).abs() < 1e-12);
     }
 
     #[test]
-    fn v988_neoarc_late_rebase_shifts_grid_instead_of_skipping(){
+    fn v988_neoarc_late_rebase_shifts_grid_instead_of_skipping() {
         // The v956 vblank alignment may nudge any deadline by up to 0.5 ms.
-        let close=|a:Instant,b:Instant|{let(x,y)=if a>b{(a,b)}else{(b,a)};x.duration_since(y)<=Duration::from_micros(600)};
-        let period=1./240.;let d=Duration::from_secs_f64(period);let base=Instant::now();
+        let close = |a: Instant, b: Instant| {
+            let (x, y) = if a > b { (a, b) } else { (b, a) };
+            x.duration_since(y) <= Duration::from_micros(600)
+        };
+        let period = 1. / 240.;
+        let d = Duration::from_secs_f64(period);
+        let base = Instant::now();
         // Small lateness (1.5 slots): the slot is presented now and the grid follows.
-        let mut c=FlowOutputCadence::default();c.late_rebase=true;c.present_period_s=period;c.next_present=Some(base);
-        let now=base+d.mul_f64(1.5);let first=c.reserve_present_deadline(now,period);
-        assert!(close(first,now));assert!(close(c.next_present.unwrap(),now+d));
+        let mut c = FlowOutputCadence::default();
+        c.late_rebase = true;
+        c.present_period_s = period;
+        c.next_present = Some(base);
+        let now = base + d.mul_f64(1.5);
+        let first = c.reserve_present_deadline(now, period);
+        assert!(close(first, now));
+        assert!(close(c.next_present.unwrap(), now + d));
         // Large lateness (5 slots): old phase-preserving skip.
-        let mut big=FlowOutputCadence::default();big.late_rebase=true;big.present_period_s=period;big.next_present=Some(base);
-        let late=base+d.mul_f64(5.2);assert!(close(big.reserve_present_deadline(late,period),base+d.mul_f64(5.0)));
+        let mut big = FlowOutputCadence::default();
+        big.late_rebase = true;
+        big.present_period_s = period;
+        big.next_present = Some(base);
+        let late = base + d.mul_f64(5.2);
+        assert!(close(
+            big.reserve_present_deadline(late, period),
+            base + d.mul_f64(5.0)
+        ));
         // Not enabled: unchanged skip behaviour (one slot later, not `now`).
-        let mut old=FlowOutputCadence::default();old.present_period_s=period;old.next_present=Some(base);
-        assert!(close(old.reserve_present_deadline(now,period),base+d));
+        let mut old = FlowOutputCadence::default();
+        old.present_period_s = period;
+        old.next_present = Some(base);
+        assert!(close(old.reserve_present_deadline(now, period), base + d));
     }
 
     #[test]
-    fn fractional_late_frame_recovers_without_short_catchup_or_grid_drift(){
-        let period=1./60.;let d=Duration::from_secs_f64(period);let base=Instant::now();let mut c=FlowOutputCadence::default();c.fractional_onnx=true;c.present_period_s=period;c.next_present=Some(base+d);c.last_present_started=Some(base+Duration::from_millis(5));
-        let reserved=c.reserve_present_deadline(base+Duration::from_millis(10),period);
-        assert!(reserved.duration_since(c.last_present_started.unwrap())>=d.mul_f64(0.9));assert_eq!(c.next_present,Some(base+d.mul_f64(2.)));
-        c.last_present_started=Some(reserved);let next=c.reserve_present_deadline(reserved,period);assert!(next.duration_since(reserved)>=d.mul_f64(0.9));assert_eq!(c.next_present,Some(base+d.mul_f64(3.)));
-        let mut integer=FlowOutputCadence::default();integer.present_period_s=period;integer.next_present=Some(base+d);integer.last_present_started=Some(base+Duration::from_millis(5));assert_eq!(integer.reserve_present_deadline(base+Duration::from_millis(10),period),base+d);
+    fn fractional_late_frame_recovers_without_short_catchup_or_grid_drift() {
+        let period = 1. / 60.;
+        let d = Duration::from_secs_f64(period);
+        let base = Instant::now();
+        let mut c = FlowOutputCadence::default();
+        c.fractional_onnx = true;
+        c.present_period_s = period;
+        c.next_present = Some(base + d);
+        c.last_present_started = Some(base + Duration::from_millis(5));
+        let reserved = c.reserve_present_deadline(base + Duration::from_millis(10), period);
+        assert!(reserved.duration_since(c.last_present_started.unwrap()) >= d.mul_f64(0.9));
+        assert_eq!(c.next_present, Some(base + d.mul_f64(2.)));
+        c.last_present_started = Some(reserved);
+        let next = c.reserve_present_deadline(reserved, period);
+        assert!(next.duration_since(reserved) >= d.mul_f64(0.9));
+        assert_eq!(c.next_present, Some(base + d.mul_f64(3.)));
+        let mut integer = FlowOutputCadence::default();
+        integer.present_period_s = period;
+        integer.next_present = Some(base + d);
+        integer.last_present_started = Some(base + Duration::from_millis(5));
+        assert_eq!(
+            integer.reserve_present_deadline(base + Duration::from_millis(10), period),
+            base + d
+        );
     }
 
     #[test]
-    fn intel_overlap_requires_distinct_owned_output_slots(){
-        let make=|key,texture|PreparedInterpGpuOutput{key,texture,size:(1280,720),padded:(1280,768),fp16:true,directml_drba_snapshot_candidate:false,preserve_float:false};
-        let a=make((1u64<<63)|1,None);let b=make((1u64<<63)|2,None);
-        assert!(intel_interp_outputs_are_independent(&[a,b]));
-        assert!(!intel_interp_outputs_are_independent(&[a,a]));
+    fn intel_overlap_requires_distinct_owned_output_slots() {
+        let make = |key, texture| PreparedInterpGpuOutput {
+            key,
+            texture,
+            size: (1280, 720),
+            padded: (1280, 768),
+            fp16: true,
+            directml_drba_snapshot_candidate: false,
+            preserve_float: false,
+        };
+        let a = make((1u64 << 63) | 1, None);
+        let b = make((1u64 << 63) | 2, None);
+        assert!(intel_interp_outputs_are_independent(&[a, b]));
+        assert!(!intel_interp_outputs_are_independent(&[a, a]));
         assert!(intel_interp_outputs_are_independent(&[a]));
-        assert!(!intel_interp_outputs_are_independent(&[make(1,None),make(2,None)]));
-        let texture=|id|GpuTex{tex:glow::NativeTexture(std::num::NonZeroU32::new(id).unwrap()),key:crate::render::gl::TexKey{w:1280,h:720,d:1,comps:4,dtype:crate::render::gl::Dtype::U8},allocation_id:id as u64,offset_x:0.,offset_y:0.};
-        let a=make(0,Some(texture(10)));let b=make(0,Some(texture(11)));
-        assert!(intel_interp_outputs_are_independent(&[a,b]));
-        assert!(!intel_interp_outputs_are_independent(&[a,a]));
-        assert!(!intel_interp_outputs_are_independent(&[a,make(1,None)]));
+        assert!(!intel_interp_outputs_are_independent(&[
+            make(1, None),
+            make(2, None)
+        ]));
+        let texture = |id| GpuTex {
+            tex: glow::NativeTexture(std::num::NonZeroU32::new(id).unwrap()),
+            key: crate::render::gl::TexKey {
+                w: 1280,
+                h: 720,
+                d: 1,
+                comps: 4,
+                dtype: crate::render::gl::Dtype::U8,
+            },
+            allocation_id: id as u64,
+            offset_x: 0.,
+            offset_y: 0.,
+        };
+        let a = make(0, Some(texture(10)));
+        let b = make(0, Some(texture(11)));
+        assert!(intel_interp_outputs_are_independent(&[a, b]));
+        assert!(!intel_interp_outputs_are_independent(&[a, a]));
+        assert!(!intel_interp_outputs_are_independent(&[a, make(1, None)]));
     }
 
     #[test]
@@ -22751,8 +24620,9 @@ mod tests {
         );
         let seek = FrameBuf {
             seq: 102,
-            received_at: Some(now + Duration::from_millis(800)),
-            source_time_100ns: Some(18_000_000),
+            received_at: Some(now + Duration::from_millis(900)),
+            // v795 keeps forward gaps up to 0.5 s; a seek is a larger jump.
+            source_time_100ns: Some(19_000_000),
             ..FrameBuf::default()
         };
         assert_eq!(
@@ -22886,37 +24756,63 @@ mod tests {
 
     #[test]
     fn interpolation_accepts_normal_and_coalesced_video_pairs() {
-        assert!(interp_pair_is_contiguous(Some(0.133), None, 0.022, false, Some(8)));
-        assert!(!interp_pair_is_contiguous(Some(0.5), None, 0.022, false, Some(8)));
+        assert!(interp_pair_is_contiguous(
+            Some(0.133),
+            None,
+            0.022,
+            false,
+            Some(8)
+        ));
+        assert!(!interp_pair_is_contiguous(
+            Some(0.5),
+            None,
+            0.022,
+            false,
+            Some(8)
+        ));
         assert!(interp_pair_is_contiguous(
             Some(1.0 / 24.0),
             Some(1.0 / 24.0),
             1.0 / 24.0,
-            false, None,
+            false,
+            None,
         ));
         assert!(interp_pair_is_contiguous(
             Some(2.0 / 24.0),
             Some(1.0 / 24.0),
             1.0 / 24.0,
-            false, None,
+            false,
+            None,
         ));
         assert!(interp_pair_is_contiguous(
             Some(2.0 / 24.0),
             Some(1.0 / 24.0),
             1.0 / 24.0,
-            true, None,
+            true,
+            None,
         ));
         assert!(interp_pair_is_contiguous(
             Some(0.300),
             Some(1.0 / 24.0),
             1.0 / 24.0,
-            true, None,
+            true,
+            None,
         ));
         assert!(!interp_pair_is_contiguous(
             Some(0.800),
             Some(1.0 / 24.0),
             1.0 / 24.0,
-            true, None,
+            false,
+            None,
+        ));
+        // v796: DirectML DRBA keeps every forward interval; large jumps are
+        // reset by classify_gpu_interp_continuity instead.
+        assert!(interp_pair_is_contiguous(
+            Some(0.800),
+            Some(1.0 / 24.0),
+            1.0 / 24.0,
+            true,
+            None,
         ));
     }
 
@@ -22926,9 +24822,16 @@ mod tests {
             Some(0.783),
             Some(1.0 / 24.0),
             0.113,
-            false, None,
+            false,
+            None,
         ));
-        assert!(!interp_pair_is_contiguous(Some(4.7), None, 4.7, false, None));
+        assert!(!interp_pair_is_contiguous(
+            Some(4.7),
+            None,
+            4.7,
+            false,
+            None
+        ));
     }
 
     #[test]
@@ -23132,7 +25035,10 @@ mod tests {
             assert_eq!(phases.len(), factor as usize);
             assert_eq!(phases.last().copied(), Some(1.0));
             assert!(phases.windows(2).all(|pair| pair[0] < pair[1]));
-            assert_eq!(onnx_output_ratio(factor, Some(1.0 / 8.0), Some(120.0)), factor as f64);
+            assert_eq!(
+                onnx_output_ratio(factor, Some(1.0 / 8.0), Some(120.0)),
+                factor as f64
+            );
         }
     }
 
@@ -23173,7 +25079,7 @@ mod tests {
             "order=wgc->fps-cap->highlight-protection->duplicate-reduction->glsl/onnx/interpolation"
         ));
         let cap = source
-            .find("// fps上限 = TARGET-rate decimation")
+            .find("// FPS cap uses target-rate decimation")
             .expect("FPS cap gate");
         let highlight = source
             .find("if took_frame && !cap_skip && s.capture_hdr")
@@ -23328,7 +25234,9 @@ mod tests {
     }
 
     #[test]
-    fn cadence_estimator_switches_quickly_between_60p_and_30p() {
+    fn cadence_estimator_ignores_short_bursts_but_follows_sustained_rate_change() {
+        // v515: a converged cadence must not flip on a short burst; a genuine
+        // rate change converges through the rolling 120-sample history.
         let mut cadence = CadenceEstimator::default();
         let mut t = 0i64;
         cadence.observe(Some(t));
@@ -23342,13 +25250,13 @@ mod tests {
             t += 333_333;
             cadence.observe(Some(t));
         }
-        assert!((cadence.period_s().unwrap() - 1.0 / 30.0).abs() < 0.000_01);
+        assert!((cadence.period_s().unwrap() - 1.0 / 60.0).abs() < 0.000_01);
 
-        for _ in 0..6 {
-            t += 166_667;
+        for _ in 0..160 {
+            t += 333_333;
             cadence.observe(Some(t));
         }
-        assert!((cadence.period_s().unwrap() - 1.0 / 60.0).abs() < 0.000_01);
+        assert!((cadence.period_s().unwrap() - 1.0 / 30.0).abs() < 0.000_01);
     }
 
     #[test]
@@ -24343,18 +26251,27 @@ mod tests {
 mod gui_render_progress_tests {
     use super::*;
     #[test]
-    fn overloaded_gui_hover_cannot_starve_rendering(){
-        let mut guard=GlslResponsivenessGuard::default();let start=Instant::now();let mut admitted=0;
-        for ms in 0..1000{if !guard.pause_for_gui(true,start+Duration::from_millis(ms)){admitted+=1;}}
-        assert_eq!(admitted,9);
-        assert!(!guard.pause_for_gui(false,start+Duration::from_secs(1)));
-        assert!(guard.pause_for_gui(true,start+Duration::from_secs(1)));
+    fn overloaded_gui_hover_cannot_starve_rendering() {
+        let mut guard = GlslResponsivenessGuard::default();
+        let start = Instant::now();
+        let mut admitted = 0;
+        for ms in 0..1000 {
+            if !guard.pause_for_gui(true, start + Duration::from_millis(ms)) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, 9);
+        assert!(!guard.pause_for_gui(false, start + Duration::from_secs(1)));
+        assert!(guard.pause_for_gui(true, start + Duration::from_secs(1)));
     }
     #[test]
-    fn leaving_gui_resumes_without_waiting_for_deadline(){
-        let mut guard=GlslResponsivenessGuard::default();let now=Instant::now();
-        assert!(guard.pause_for_gui(true,now));assert!(!guard.pause_for_gui(false,now));
-        guard.reset();assert!(!guard.pause_for_gui(false,now));
+    fn leaving_gui_resumes_without_waiting_for_deadline() {
+        let mut guard = GlslResponsivenessGuard::default();
+        let now = Instant::now();
+        assert!(guard.pause_for_gui(true, now));
+        assert!(!guard.pause_for_gui(false, now));
+        guard.reset();
+        assert!(!guard.pause_for_gui(false, now));
     }
 }
 
@@ -24370,10 +26287,18 @@ mod v938_rife_admission_tests {
         assert_eq!(n, 0);
         let mut kept = Vec::new();
         for _ in 0..pairs {
-            let ts = if n == 0 { requested.clone() } else { drba_admit_timesteps(&requested, 1.0 / 24.0, ema, n, &mut credit, &mut rot) };
+            let ts = if n == 0 {
+                requested.clone()
+            } else {
+                drba_admit_timesteps(&requested, 1.0 / 24.0, ema, n, &mut credit, &mut rot)
+            };
             if !ts.is_empty() {
                 // split path cost model: trunk 12ms on the first mid + 13ms per mid
-                let cost = if pair_ms > 0.0 { pair_ms / mids as f64 * ts.len() as f64 } else { 12.0 + 13.0 * ts.len() as f64 };
+                let cost = if pair_ms > 0.0 {
+                    pair_ms / mids as f64 * ts.len() as f64
+                } else {
+                    12.0 + 13.0 * ts.len() as f64
+                };
                 observe_rife_midpoint_cost(&mut ema, &mut n, cost, ts.len(), 1.0 / 24.0);
             }
             kept.push(ts.len());

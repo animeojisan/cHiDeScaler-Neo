@@ -187,6 +187,31 @@ pub fn adapter_for_luid(adapters: &[GpuAdapter], luid: Option<u64>) -> Option<&G
     adapters.iter().find(|adapter| adapter.luid == wanted)
 }
 
+pub fn pci_identity(adapter: &GpuAdapter) -> [u32; 4] {
+    [
+        adapter.vendor_id,
+        adapter.pci_device_id,
+        adapter.subsys_id,
+        adapter.revision,
+    ]
+}
+
+pub fn restore_adapter(
+    adapters: &[GpuAdapter],
+    luid: u64,
+    pci: Option<[u32; 4]>,
+) -> Option<&GpuAdapter> {
+    if let Some(adapter) = adapter_for_luid(adapters, Some(luid))
+        && pci.is_none_or(|id| pci_identity(adapter) == id)
+    {
+        return Some(adapter);
+    }
+    let id = pci?;
+    let mut matches = adapters.iter().filter(|a| pci_identity(a) == id);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 /// User-facing label for a physical adapter. Two real adapters may have the
 /// exact same model name, so add a stable GPU ordinal only in that case. Same-
 /// LUID duplicates have already been removed by `normalize_adapters`.

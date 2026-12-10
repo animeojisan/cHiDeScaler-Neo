@@ -38,3 +38,7 @@ _diagnostics/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local DLSS SDK checkout used only by BUILD_DLSSNR_BACKEND.bat (not redistributed)
+/external/
+/BUILD_DLSSNR_BACKEND.log

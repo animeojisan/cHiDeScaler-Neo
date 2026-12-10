@@ -145,4 +145,18 @@ Every locale JSON must start with `_language_name`, `_language_code`, and `_lang
 | `glsl.params.live_help` | Changes are applied live while capture is running. |
 | `glsl.params.reset` | Reset to defaults |
 | `common.close` | Close |
-
+| `interpolation.boost` | Boost |
+| `interpolation.boost_help` | Speeds up supported RIFE models.<br>Effective at x2.5 and above. Output can differ slightly. |
+| `load_detection.title` | Load Detection |
+| `load_detection.help` | ON: stop capture after sustained critical overload. OFF: disable only automatic Stop and keep playback running. |
+| `capture.target_missing` | The capture target is no longer available. |
+| `filter.settings` | Filter settings |
+| `tensorrt.engine_building` | Preparing TensorRT engine |
+| `tensorrt.engine_current` | Building the engine for the current ONNX model. |
+| `tensorrt.engine_waiting_next` | Waiting for the next ONNX model to begin processing. |
+| `tensorrt.engine_label` | Engine |
+| `tensorrt.engine_elapsed` | Engine build elapsed |
+| `tensorrt.stop_requested` | Stop requested. Capture will close after the current TensorRT operation finishes. |
+| `tensorrt.switch_failed` | TensorRT switch failed; the current backend remains active |
+| `tensorrt.backend_help` | NVIDIA Tensor Core inference. Unsupported models fall back to DirectML. |
+| `neoarc.backend_help` | Intel Arc GPU inference. Unsupported models and failures use DirectML. |

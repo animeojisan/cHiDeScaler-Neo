@@ -126,6 +126,73 @@ pub fn activate_custom_locale(locale: Option<&CustomLocale>) {
     if let Ok(mut active) = ACTIVE_CUSTOM.write() {
         *active = locale.map(|locale| locale.catalog.clone());
     }
+    if let Ok(mut font) = ACTIVE_CUSTOM_FONT.write() {
+        *font =
+            locale.map(|locale| custom_font_family(&locale.tag, locale.catalog.values().copied()));
+        if let Some(locale) = locale {
+            log::info!(
+                "ui-font: custom locale={} family={}",
+                locale.tag,
+                font.unwrap_or("ui_latin")
+            );
+        }
+    }
+}
+
+static ACTIVE_CUSTOM_FONT: LazyLock<RwLock<Option<&'static str>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// v1018: font family registered by the GUI that suits the active user-added
+/// locale, or None when a bundled language is active.
+pub fn active_custom_font_family() -> Option<&'static str> {
+    ACTIVE_CUSTOM_FONT.read().ok().and_then(|font| *font)
+}
+
+/// Picks the native UI font family for a user-added locale from the script its
+/// translated text is written in, so its letters, digits and punctuation all
+/// come from one font (one baseline) instead of Segoe UI plus a fallback.
+pub fn custom_font_family<'a>(tag: &str, values: impl Iterator<Item = &'a str>) -> &'static str {
+    let (mut letters, mut kana, mut hangul, mut han, mut thai, mut indic, mut myanmar) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for ch in values.flat_map(str::chars) {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        letters += 1;
+        match ch as u32 {
+            0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => kana += 1,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => hangul += 1,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF => han += 1,
+            0x0E00..=0x0E7F => thai += 1,
+            0x0900..=0x0DFF => indic += 1,
+            0x1000..=0x109F => myanmar += 1,
+            _ => {}
+        }
+    }
+    let tag = tag.to_ascii_lowercase();
+    let significant = |count: usize| count > 0 && count * 10 >= letters;
+    if significant(kana) || (significant(han) && tag.starts_with("ja")) {
+        "ui_ja"
+    } else if significant(hangul) {
+        "ui_ko"
+    } else if significant(han) {
+        if ["hant", "-tw", "-hk", "-mo", "_tw", "_hk", "_mo"]
+            .iter()
+            .any(|t| tag.contains(t))
+        {
+            "ui_zh_tw"
+        } else {
+            "ui_zh_cn"
+        }
+    } else if significant(thai) {
+        "ui_thai"
+    } else if significant(indic) {
+        "ui_indic"
+    } else if significant(myanmar) {
+        "ui_myanmar"
+    } else {
+        "ui_latin"
+    }
 }
 
 pub const ALL_LANGUAGES: [UiLanguage; 9] = [
@@ -465,6 +532,32 @@ pub fn legacy_text<'a>(lang: UiLanguage, ja: &'a str, en: &'a str) -> &'a str {
         }
         "A preset with this name already exists." => "preset.exists",
         "The selected preset could not be found." => "preset.not_found",
+        "Boost" => "interpolation.boost",
+        "Speeds up supported RIFE models.\nEffective at x2.5 and above. Output can differ slightly." => {
+            "interpolation.boost_help"
+        }
+        "Load Detection" => "load_detection.title",
+        "ON: stop capture after sustained critical overload. OFF: disable only automatic Stop and keep playback running." => {
+            "load_detection.help"
+        }
+        "The capture target is no longer available." => "capture.target_missing",
+        "Filter settings" => "filter.settings",
+        "Preparing TensorRT engine" => "tensorrt.engine_building",
+        "Building the engine for the current ONNX model." => "tensorrt.engine_current",
+        "Waiting for the next ONNX model to begin processing." => "tensorrt.engine_waiting_next",
+        "Engine" => "tensorrt.engine_label",
+        "Engine build elapsed" => "tensorrt.engine_elapsed",
+        "Stop requested. Capture will close after the current TensorRT operation finishes." => {
+            "tensorrt.stop_requested"
+        }
+        "TensorRT switch failed; the current backend remains active" => "tensorrt.switch_failed",
+        "NVIDIA Tensor Core inference. Unsupported models fall back to DirectML." => {
+            "tensorrt.backend_help"
+        }
+        "Intel Arc GPU inference. Unsupported models and failures use DirectML." => {
+            "neoarc.backend_help"
+        }
+        "TensorRT (preparing)" => "tensorrt.preparing_label",
         _ => return if lang == UiLanguage::JaJp { ja } else { en },
     };
     text(lang, key)
@@ -536,6 +629,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_locale_font_follows_its_script() {
+        let pick =
+            |tag: &str, text: &str| custom_font_family(tag, [text, "Neo GPU ONNX"].into_iter());
+        assert_eq!(pick("ru-RU", "Остановить масштабирование"), "ui_latin");
+        assert_eq!(pick("vi-VN", "Dừng phóng to"), "ui_latin");
+        assert_eq!(pick("zh-HK", "停止放大畫面處理"), "ui_zh_tw");
+        assert_eq!(pick("zh-Hant", "停止放大畫面處理"), "ui_zh_tw");
+        assert_eq!(pick("zh-SG", "停止放大画面处理"), "ui_zh_cn");
+        assert_eq!(pick("ja-Kansai", "拡大をやめるで"), "ui_ja");
+        assert_eq!(pick("ko-KP", "확대를 중지합니다"), "ui_ko");
+        assert_eq!(pick("th-TH", "หยุดการขยายภาพ"), "ui_thai");
+        assert_eq!(pick("hi-IN", "स्केलिंग रोकें"), "ui_indic");
+        assert_eq!(pick("my-MM", "ချဲ့ခြင်းကိုရပ်ပါ"), "ui_myanmar");
     }
 
     #[test]

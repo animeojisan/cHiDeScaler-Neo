@@ -10024,7 +10024,12 @@ mod tests {
             g.expect_teleport.is_none(),
             "fresh event must clear the settle"
         );
-        assert_eq!(g.virt, virt0);
+        // The first verified event is genuine motion (+3,+2 source px) and is
+        // applied, never a jump toward the GUI.
+        assert!(g.virt.0 > virt0.0 && g.virt.1 > virt0.1);
+        assert!((g.virt.0 - virt0.0) < 8.0 && (g.virt.1 - virt0.1) < 8.0);
+        assert!(!virtual_over_ui(&g));
+        let virt_fresh = g.virt;
 
         // subsequent real moves track normally again
         handle_move(
@@ -10035,7 +10040,7 @@ mod tests {
             (tx + 11, ty + 2),
         );
         assert!(
-            (g.virt.0 - virt0.0).abs() > 0.5,
+            (g.virt.0 - virt_fresh.0).abs() > 0.5,
             "sprite must track real moves after the settle"
         );
     }

@@ -4,11 +4,35 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Internal command code; persisted settings keep a backward-compatible integer.
-pub const INTERP_25_CODE:u32=25;
-pub fn normalize_interp_code(code:u32)->u32{if code==INTERP_25_CODE{code}else{code.clamp(2,15)}}
-pub fn interp_capacity(code:u32)->u32{if code==INTERP_25_CODE{3}else{code.clamp(2,15)}}
-pub fn interp_ratio(code:u32)->f64{if code==INTERP_25_CODE{2.5}else{code.clamp(2,15)as f64}}
-pub fn interp_label(code:u32)->String{if code==INTERP_25_CODE{"x2.5".into()}else{format!("x{}",code.clamp(2,15))}}
+pub const INTERP_25_CODE: u32 = 25;
+pub fn normalize_interp_code(code: u32) -> u32 {
+    if code == INTERP_25_CODE {
+        code
+    } else {
+        code.clamp(2, 15)
+    }
+}
+pub fn interp_capacity(code: u32) -> u32 {
+    if code == INTERP_25_CODE {
+        3
+    } else {
+        code.clamp(2, 15)
+    }
+}
+pub fn interp_ratio(code: u32) -> f64 {
+    if code == INTERP_25_CODE {
+        2.5
+    } else {
+        code.clamp(2, 15) as f64
+    }
+}
+pub fn interp_label(code: u32) -> String {
+    if code == INTERP_25_CODE {
+        "x2.5".into()
+    } else {
+        format!("x{}", code.clamp(2, 15))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StageSpec {
@@ -454,13 +478,16 @@ pub struct Settings {
     /// Legacy saved value; retained for compatibility and ignored by the fixed Low400 mapper.
     #[serde(default)]
     pub hdr_sdr_mode: HdrSdrMode,
-    /// Stable DXGI adapter LUID selected by the user. None = Auto.
+    /// Current Windows session DXGI adapter LUID selected by the user. None = Auto.
     /// Neo first asks Windows/driver to place WGPU/WGL on this adapter. If an
     /// explicit request cannot move the render GPU, ONNX still uses the
     /// selected adapter and falls back to the existing cross-GPU/CPU transfer
     /// paths rather than silently running AI inference on the iGPU.
     #[serde(default)]
     pub gpu_adapter_luid: Option<u64>,
+    /// PCI vendor, device, subsystem and revision for recovery after a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_adapter_pci: Option<[u32; 4]>,
     /// Force compatible GLSL stages through Vulkan on the explicitly selected
     /// GPU even when that adapter already owns the OpenGL presentation context.
     /// False keeps the normal same-GPU OpenGL fast path; cross-GPU explicit
@@ -533,9 +560,18 @@ fn default_hotkey() -> String {
     "Ctrl+Alt+Z".into()
 }
 
-impl Settings{
-    pub fn interp_factor_code(&self)->u32{if self.interp_fractional_25{INTERP_25_CODE}else{self.interp_factor.clamp(2,15)}}
-    pub fn set_interp_factor_code(&mut self,code:u32){self.interp_fractional_25=code==INTERP_25_CODE;self.interp_factor=interp_capacity(code);}
+impl Settings {
+    pub fn interp_factor_code(&self) -> u32 {
+        if self.interp_fractional_25 {
+            INTERP_25_CODE
+        } else {
+            self.interp_factor.clamp(2, 15)
+        }
+    }
+    pub fn set_interp_factor_code(&mut self, code: u32) {
+        self.interp_fractional_25 = code == INTERP_25_CODE;
+        self.interp_factor = interp_capacity(code);
+    }
 }
 
 impl Default for Settings {
@@ -578,6 +614,7 @@ impl Default for Settings {
             hdr_capture: false,
             hdr_sdr_mode: HdrSdrMode::Low400,
             gpu_adapter_luid: None,
+            gpu_adapter_pci: None,
             gpu_force_vulkan: false,
             onnx_backend: OnnxBackendPreference::DirectML,
             capture_resolution: None,
@@ -790,7 +827,21 @@ mod tests {
     }
 }
 
-#[cfg(test)]mod fractional_rate_tests{
- use super::*;
- #[test]fn x25_settings_keep_safe_integer_fallback_and_roundtrip(){let mut settings=Settings::default();assert_eq!(settings.interp_factor_code(),2);settings.set_interp_factor_code(INTERP_25_CODE);assert_eq!(settings.interp_factor,3);assert_eq!(interp_label(settings.interp_factor_code()),"x2.5");let json=serde_json::to_string(&settings).unwrap();let restored:Settings=serde_json::from_str(&json).unwrap();assert_eq!(restored.interp_factor_code(),INTERP_25_CODE);settings.set_interp_factor_code(3);assert!(!settings.interp_fractional_25);assert_eq!(settings.interp_factor_code(),3);}
+#[cfg(test)]
+mod fractional_rate_tests {
+    use super::*;
+    #[test]
+    fn x25_settings_keep_safe_integer_fallback_and_roundtrip() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.interp_factor_code(), 2);
+        settings.set_interp_factor_code(INTERP_25_CODE);
+        assert_eq!(settings.interp_factor, 3);
+        assert_eq!(interp_label(settings.interp_factor_code()), "x2.5");
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.interp_factor_code(), INTERP_25_CODE);
+        settings.set_interp_factor_code(3);
+        assert!(!settings.interp_fractional_25);
+        assert_eq!(settings.interp_factor_code(), 3);
+    }
 }

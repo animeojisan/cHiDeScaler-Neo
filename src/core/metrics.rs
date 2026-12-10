@@ -44,8 +44,11 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn display_stages(&self) -> Vec<(String, StageStat)> {
         let mut rows = Vec::new();
-        let interp_summary_name = self.interpolation_stage.as_ref()
-            .filter(|name| self.stages.contains_key(*name)).cloned();
+        let interp_summary_name = self
+            .interpolation_stage
+            .as_ref()
+            .filter(|name| self.stages.contains_key(*name))
+            .cloned();
         let mut interp_row: Option<(usize, String, StageStat)> = None;
         for name in &self.stage_order {
             let Some(st) = self.stages.get(name) else {
@@ -171,8 +174,7 @@ impl Metrics {
         g.configured_stage_order = configured.clone();
 
         g.snap.stages.retain(|name, _stat| {
-            configured.iter().any(|current| current == name)
-                || is_frame_interpolation_detail(name)
+            configured.iter().any(|current| current == name) || is_frame_interpolation_detail(name)
         });
         let mut stage_order = configured;
         for name in g.snap.stage_order.clone() {
@@ -817,10 +819,10 @@ mod tests {
         metrics.probe(&name, "onnx", 9.0);
         assert!((metrics.snapshot().stages.get(&name).unwrap().ms - 8.0).abs() < 0.001);
 
-        // After the bounded provider-settle window, ordinary steady-state EWMA
-        // resumes instead of permanently making the statistics noisy.
+        // After the bounded provider-settle window, ONNX stages report the
+        // completed provider-frame timing directly (v835), not an EWMA.
         metrics.probe(&name, "onnx", 6.0);
-        assert!((metrics.snapshot().stages.get(&name).unwrap().ms - 7.8).abs() < 0.001);
+        assert!((metrics.snapshot().stages.get(&name).unwrap().ms - 6.0).abs() < 0.001);
     }
 
     #[test]
@@ -840,14 +842,15 @@ mod tests {
     }
 
     #[test]
-    fn steady_onnx_display_tracks_live_timing_at_half_weight() {
+    fn steady_onnx_display_reports_the_latest_provider_timing() {
+        // v835: a steady ONNX stage shows the latest completed provider frame.
         let metrics = Metrics::default();
         metrics.set_enabled(true);
         let name = "esrgan.onnx [NeoAMD]".to_string();
         metrics.set_stage_order(vec![name.clone()]);
         metrics.probe(&name, "onnx", 14.0);
         metrics.probe(&name, "onnx", 16.0);
-        assert!((metrics.snapshot().stages.get(&name).unwrap().ms - 15.0).abs() < 0.001);
+        assert!((metrics.snapshot().stages.get(&name).unwrap().ms - 16.0).abs() < 0.001);
     }
 
     #[test]

@@ -38,9 +38,9 @@ DLSSNR runtimes without requiring a Neo rebuild. It does not make an unknown
 runtime trusted; only use runtime binaries from sources you accept and under
 terms that permit your use.
 
-The public package includes the active `backend.json`. Rebuilding the bridge with
+The active `backend.json` is the canonical manifest. Rebuilding the bridge with
 `BUILD_DLSSNR_BACKEND.bat` regenerates that manifest with the matching bridge
-SHA-256.
+SHA-256; separate example manifests are not required.
 
 ## Initial ABI
 
@@ -97,9 +97,11 @@ Style, Intensity, Local Tone, Local Structure, Skin Structure, Automatic Mask,
 and UI Correction. Applying create-latched settings restarts only the isolated
 DLSSNR worker/session.
 
-For runtimes requiring four-pixel aligned dimensions, Neo preserves the logical
-capture size and edge-pads only the private worker geometry. Example:
-`1440x810 -> 1440x812 -> 1440x810`. Aligned modes are unchanged.
+For the Feature 18 runtime geometry used by Neo, the logical capture size stays
+authoritative while only the private DLSSNR working frame is aligned: width to
+64 pixels (256-byte RGBA8 rows) and height to 16 pixels. Missing border pixels
+use reflection padding. Example: `1440x810 -> 1472x816 -> 1440x810`. Modes
+already satisfying those working-alignment requirements are unchanged.
 
 The NVIDIA SDK/runtime is not bundled. This integration remains an experimental
 Feature 18 path; compatibility with arbitrary runtime versions or GPUs is not

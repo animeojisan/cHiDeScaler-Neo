@@ -414,7 +414,9 @@ fn content_diag_present(gc: &mut GlContext, tex: GpuTex) {
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Option<St>> = Mutex::new(None);
-    if !*ENABLED.get_or_init(|| std::env::var("CHIDESCALER_CONTENT_DIAG").ok().as_deref() != Some("off")) {
+    if !*ENABLED
+        .get_or_init(|| std::env::var("CHIDESCALER_CONTENT_DIAG").ok().as_deref() != Some("off"))
+    {
         return;
     }
     if tex.w() < 64 || tex.h() < 36 {
@@ -442,7 +444,9 @@ fn content_diag_present(gc: &mut GlContext, tex: GpuTex) {
         return;
     }
     st.last_sample = now;
-    let Ok(small) = crate::render::scaler::resample(gc, tex, 64, 36, crate::render::scaler::Kernel::Bilinear) else {
+    let Ok(small) =
+        crate::render::scaler::resample(gc, tex, 64, 36, crate::render::scaler::Kernel::Bilinear)
+    else {
         return;
     };
     let px = gc.download_rgba8(small);
@@ -489,7 +493,16 @@ mod prepared_present_tests {
         let gl = Rc::new(unsafe { glow::Context::from_loader_function(|n| overlay.win.loader(n)) });
         let mut gc = GlContext::new(gl);
         for (w, h) in [(960, 540), (1280, 720), (1920, 1080)] {
-            let pixels: Vec<u8> = (0..w*h).flat_map(|i| [(i%251) as u8, ((i*3)%251) as u8, ((i*7)%251) as u8, (i%256) as u8]).collect();
+            let pixels: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    [
+                        (i % 251) as u8,
+                        ((i * 3) % 251) as u8,
+                        ((i * 7) % 251) as u8,
+                        (i % 256) as u8,
+                    ]
+                })
+                .collect();
             let src = gc.upload_rgba8(w, h, &pixels);
             let mut cpu_ms = Vec::new();
             let mut gpu_ms = Vec::new();
@@ -498,12 +511,16 @@ mod prepared_present_tests {
                 let cpu = gc.download_rgba8(src);
                 let old = gc.upload_rgba8(w, h, &cpu);
                 gc.finish();
-                if round > 1 { cpu_ms.push(start.elapsed().as_secs_f64()*1000.0); }
+                if round > 1 {
+                    cpu_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
                 assert_eq!(pixels, gc.download_rgba8(old));
                 gc.recycle(old);
                 let start = std::time::Instant::now();
                 let owned = gc.snapshot_transition_rgba8(src).unwrap();
-                if round > 1 { gpu_ms.push(start.elapsed().as_secs_f64()*1000.0); }
+                if round > 1 {
+                    gpu_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
                 assert_eq!(pixels, gc.download_rgba8(owned));
                 gc.recycle(owned);
                 gc.trim_transient_pool(0);
@@ -514,29 +531,45 @@ mod prepared_present_tests {
             assert_eq!(pixels, gc.download_rgba8(owned));
             gc.release_frame(&[owned]);
             assert_eq!(pixels, gc.download_rgba8(owned));
-            cpu_ms.sort_by(f64::total_cmp); gpu_ms.sort_by(f64::total_cmp);
-            println!("transition-snapshot-bench: size={}x{} cpu_median_ms={:.3} gpu_median_ms={:.3} pixels=exact", w, h, cpu_ms[5], gpu_ms[5]);
-            gc.recycle(owned); gc.trim_transient_pool(0);
+            cpu_ms.sort_by(f64::total_cmp);
+            gpu_ms.sort_by(f64::total_cmp);
+            println!(
+                "transition-snapshot-bench: size={}x{} cpu_median_ms={:.3} gpu_median_ms={:.3} pixels=exact",
+                w, h, cpu_ms[5], gpu_ms[5]
+            );
+            gc.recycle(owned);
+            gc.trim_transient_pool(0);
             assert_eq!(gc.live_texture_count(), 0);
         }
     }
 
     #[test]
     fn prepared_back_buffer_matches_regular_draw_without_changing_texture() {
-        let overlay=OverlayWindow::new(128,96).unwrap();
-        let gl=Rc::new(unsafe{glow::Context::from_loader_function(|n|overlay.win.loader(n))});
-        let mut gc=GlContext::new(gl);
-        for (w,h) in [(128,96),(96,96),(64,32)] {
-            let pixels:Vec<u8>=(0..w*h).flat_map(|i|[(i%251)as u8,((i*3)%251)as u8,((i*7)%251)as u8,255]).collect();
-            let tex=gc.upload_rgba8(w,h,&pixels);
-            overlay.present(&mut gc,tex).unwrap();
-            overlay.prepare_back_buffer(&mut gc,tex).unwrap();gc.finish();
-            let expected=overlay.read_front_pixels(&gc);
+        let overlay = OverlayWindow::new(128, 96).unwrap();
+        let gl = Rc::new(unsafe { glow::Context::from_loader_function(|n| overlay.win.loader(n)) });
+        let mut gc = GlContext::new(gl);
+        for (w, h) in [(128, 96), (96, 96), (64, 32)] {
+            let pixels: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    [
+                        (i % 251) as u8,
+                        ((i * 3) % 251) as u8,
+                        ((i * 7) % 251) as u8,
+                        255,
+                    ]
+                })
+                .collect();
+            let tex = gc.upload_rgba8(w, h, &pixels);
+            overlay.present(&mut gc, tex).unwrap();
+            overlay.prepare_back_buffer(&mut gc, tex).unwrap();
+            gc.finish();
+            let expected = overlay.read_front_pixels(&gc);
             overlay.swap_prepared_back_buffer().unwrap();
-            overlay.prepare_back_buffer(&mut gc,tex).unwrap();gc.finish();
-            assert_eq!(expected,overlay.read_front_pixels(&gc));
-            assert_eq!(pixels,gc.download_rgba8(tex));
-            assert!(expected.chunks_exact(4).any(|p|p[0]>0));
+            overlay.prepare_back_buffer(&mut gc, tex).unwrap();
+            gc.finish();
+            assert_eq!(expected, overlay.read_front_pixels(&gc));
+            assert_eq!(pixels, gc.download_rgba8(tex));
+            assert!(expected.chunks_exact(4).any(|p| p[0] > 0));
         }
     }
 }

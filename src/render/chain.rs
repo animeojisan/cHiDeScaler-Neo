@@ -170,7 +170,12 @@ impl Stage {
 
     pub fn metrics_name(&self) -> String {
         match self {
-            Stage::Onnx { name, stage, metric_label, .. } => {
+            Stage::Onnx {
+                name,
+                stage,
+                metric_label,
+                ..
+            } => {
                 // Metadata must never wait for a worker's GPU inference.
                 // Refresh when idle so provider fallback labels still update.
                 if let Ok(guard) = stage.try_lock() {
@@ -314,7 +319,12 @@ impl StageFactory {
             .count();
         let carried_neoamd = onnx
             .keys()
-            .filter(|key| matches!(key.preference, OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX))
+            .filter(|key| {
+                matches!(
+                    key.preference,
+                    OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX
+                )
+            })
             .count();
         if carried_tensorrt > 0 || carried_neoamd > 0 {
             log::info!(
@@ -460,9 +470,11 @@ impl StageFactory {
                     // v977: NeoAMD reads NEOAMD_RIFE_PHASE_SHARE at session creation too.
                     interp_boost: matches!(
                         self.onnx_preference,
-                        OnnxBackendPreference::NeoRTX | OnnxBackendPreference::NeoArc | OnnxBackendPreference::NeoAMD
-                    )
-                        && std::env::var("NEORTX_RIFE_PHASE_SHARE").is_ok_and(|v| v == "1"),
+                        OnnxBackendPreference::NeoRTX
+                            | OnnxBackendPreference::NeoArc
+                            | OnnxBackendPreference::NeoAMD
+                    ) && std::env::var("NEORTX_RIFE_PHASE_SHARE")
+                        .is_ok_and(|v| v == "1"),
                     neo_accel: super::onnx_accel::neoaccel_enabled()
                         && super::onnx_accel::analyze_local_image_model(&path)
                             .ok()
@@ -476,12 +488,17 @@ impl StageFactory {
                 if self.onnx_preference == OnnxBackendPreference::NeoArc
                     && !self.last_active_onnx.contains(&cache_key)
                     && self.onnx.get(&cache_key).is_some_and(|(stage, _, _)| {
-                        stage.try_lock().map(|stage| stage.metrics_provider_label() != "NeoARC")
+                        stage
+                            .try_lock()
+                            .map(|stage| stage.metrics_provider_label() != "NeoARC")
                             .unwrap_or(true)
                     })
                 {
                     self.onnx.remove(&cache_key);
-                    log::info!("neoarc-session-cache-rebuild: model={} reason=inactive-fallback-or-busy policy=fresh-session", name);
+                    log::info!(
+                        "neoarc-session-cache-rebuild: model={} reason=inactive-fallback-or-busy policy=fresh-session",
+                        name
+                    );
                 }
                 let (stage, is_interp) = match self.onnx.get(&cache_key) {
                     Some((s, is_interp, _is_neoarc)) => {
@@ -517,13 +534,15 @@ impl StageFactory {
                             is_interp,
                             fallback_reason
                         );
-                        self.onnx.insert(cache_key.clone(), (s.clone(), is_interp, is_neoarc));
+                        self.onnx
+                            .insert(cache_key.clone(), (s.clone(), is_interp, is_neoarc));
                         (s, is_interp)
                     }
                 };
                 self.touch_onnx_cache_key(&cache_key);
                 let metric_label = RefCell::new(format!(
-                    "{name} [{}]", stage.lock().unwrap().metrics_provider_label()
+                    "{name} [{}]",
+                    stage.lock().unwrap().metrics_provider_label()
                 ));
                 Ok(Stage::Onnx {
                     name,
@@ -589,25 +608,39 @@ impl StageFactory {
         // for older MRU sessions. This keeps a five-model chain fully warm on
         // Stop -> Start while still preventing unbounded preset/model growth.
         let neoarc_cache = self.onnx_preference == OnnxBackendPreference::NeoArc
-            && std::env::var("CHIDESCALER_NEOARC_SESSION_CACHE").ok().as_deref() != Some("off")
+            && std::env::var("CHIDESCALER_NEOARC_SESSION_CACHE")
+                .ok()
+                .as_deref()
+                != Some("off")
             && super::neoarc_backend::warm_gl_budget();
-        if !neoarc_cache && !matches!(
-            self.onnx_preference,
-            OnnxBackendPreference::TensorRT | OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX
-        ) {
+        if !neoarc_cache
+            && !matches!(
+                self.onnx_preference,
+                OnnxBackendPreference::TensorRT
+                    | OnnxBackendPreference::NeoAMD
+                    | OnnxBackendPreference::NeoRTX
+            )
+        {
             self.onnx.retain(|key, _| active.contains(key));
         } else {
             let mut keep = active.clone();
             // NeoArc keeps model/provider sessions only after the old
             // chain retires its GL bridge. Existing validation/history resets
             // still run on every reactivation. Never retain a DML fallback.
-            let target = if neoarc_cache { 5 } else { OPTIONAL_BACKEND_SESSION_CACHE_LIMIT }.max(keep.len());
+            let target = if neoarc_cache {
+                5
+            } else {
+                OPTIONAL_BACKEND_SESSION_CACHE_LIMIT
+            }
+            .max(keep.len());
             for key in self.onnx_lru.iter().rev() {
                 if keep.len() >= target {
                     break;
                 }
-                let eligible = self.onnx.get(key).is_some_and(|(_, _, is_neoarc)|
-                    !neoarc_cache || *is_neoarc);
+                let eligible = self
+                    .onnx
+                    .get(key)
+                    .is_some_and(|(_, _, is_neoarc)| !neoarc_cache || *is_neoarc);
                 if key.preference == self.onnx_preference && eligible {
                     keep.insert(key.clone());
                 }
@@ -627,8 +660,7 @@ impl StageFactory {
         }
         let remaining: HashSet<OnnxCacheKey> = self.onnx.keys().cloned().collect();
         self.onnx_lru.retain(|key| remaining.contains(key));
-        self.last_active_onnx
-            .retain(|key| remaining.contains(key));
+        self.last_active_onnx.retain(|key| remaining.contains(key));
     }
 
     fn evict_onnx_path(&mut self, path: &str) -> usize {
@@ -636,8 +668,7 @@ impl StageFactory {
         self.onnx.retain(|key, _| key.path != path);
         let remaining: HashSet<OnnxCacheKey> = self.onnx.keys().cloned().collect();
         self.onnx_lru.retain(|key| remaining.contains(key));
-        self.last_active_onnx
-            .retain(|key| remaining.contains(key));
+        self.last_active_onnx.retain(|key| remaining.contains(key));
         before.saturating_sub(self.onnx.len())
     }
 
@@ -667,8 +698,7 @@ impl StageFactory {
         });
         let remaining: HashSet<OnnxCacheKey> = self.onnx.keys().cloned().collect();
         self.onnx_lru.retain(|key| remaining.contains(key));
-        self.last_active_onnx
-            .retain(|key| remaining.contains(key));
+        self.last_active_onnx.retain(|key| remaining.contains(key));
         before.saturating_sub(self.onnx.len())
     }
 
@@ -692,8 +722,7 @@ impl StageFactory {
         });
         let remaining: HashSet<OnnxCacheKey> = self.onnx.keys().cloned().collect();
         self.onnx_lru.retain(|key| remaining.contains(key));
-        self.last_active_onnx
-            .retain(|key| remaining.contains(key));
+        self.last_active_onnx.retain(|key| remaining.contains(key));
         let dropped = before.saturating_sub(self.onnx.len());
         if dropped > 0 {
             log::info!(
@@ -728,7 +757,9 @@ impl StageFactory {
             }
             if matches!(
                 key.preference,
-                OnnxBackendPreference::TensorRT | OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX
+                OnnxBackendPreference::TensorRT
+                    | OnnxBackendPreference::NeoAMD
+                    | OnnxBackendPreference::NeoRTX
             ) && self.onnx.contains_key(key)
             {
                 keep.insert(key.clone());
@@ -741,7 +772,9 @@ impl StageFactory {
             }
             if matches!(
                 key.preference,
-                OnnxBackendPreference::TensorRT | OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX
+                OnnxBackendPreference::TensorRT
+                    | OnnxBackendPreference::NeoAMD
+                    | OnnxBackendPreference::NeoRTX
             ) && self.onnx.contains_key(key)
             {
                 keep.insert(key.clone());
@@ -750,8 +783,7 @@ impl StageFactory {
         self.onnx.retain(|key, _| keep.contains(key));
         let remaining: HashSet<OnnxCacheKey> = self.onnx.keys().cloned().collect();
         self.onnx_lru.retain(|key| remaining.contains(key));
-        self.last_active_onnx
-            .retain(|key| remaining.contains(key));
+        self.last_active_onnx.retain(|key| remaining.contains(key));
         let kept = self.onnx.len();
         if before != kept || kept > 0 {
             let kept_trt = self
@@ -762,7 +794,12 @@ impl StageFactory {
             let kept_neoamd = self
                 .onnx
                 .keys()
-                .filter(|key| matches!(key.preference, OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX))
+                .filter(|key| {
+                    matches!(
+                        key.preference,
+                        OnnxBackendPreference::NeoAMD | OnnxBackendPreference::NeoRTX
+                    )
+                })
                 .count();
             log::info!(
                 "onnx-session-restart-cache: kept_tensorrt={} kept_neoamd={} dropped_other={} limit={} last_active={} policy=last-chain-first-then-lru",
@@ -1014,12 +1051,29 @@ fn log_directml_temporal_height_limit(
 }
 
 impl FilterChain {
-    pub(crate) fn supports_dml_wgl_capture(&self)->bool{
-        let mut found=false;
-        for stage in &self.stages{match stage{
-            Stage::Onnx{stage,is_interp,..}=>{let mut stage=stage.lock().unwrap();let supported=if *is_interp{stage.supports_dml_wgl_interp()}else{stage.supports_dml_wgl_capture()};if !supported{return false;}found=true;},
-            Stage::Glsl{..}|Stage::Slangp{..}=>{},_=>return false,
-        }}found
+    pub(crate) fn supports_dml_wgl_capture(&self) -> bool {
+        let mut found = false;
+        for stage in &self.stages {
+            match stage {
+                Stage::Onnx {
+                    stage, is_interp, ..
+                } => {
+                    let mut stage = stage.lock().unwrap();
+                    let supported = if *is_interp {
+                        stage.supports_dml_wgl_interp()
+                    } else {
+                        stage.supports_dml_wgl_capture()
+                    };
+                    if !supported {
+                        return false;
+                    }
+                    found = true;
+                }
+                Stage::Glsl { .. } | Stage::Slangp { .. } => {}
+                _ => return false,
+            }
+        }
+        found
     }
 
     pub fn mvutensils_stage(&self) -> Option<(usize, &super::mvutensils_neo::Options)> {
@@ -1037,14 +1091,22 @@ impl FilterChain {
     /// path so they do not pay an extra queueing frame for no throughput gain.
     pub fn mvutensils_cpu_pipeline_beneficial(&self, index: usize) -> bool {
         let regular_onnx = |stage: Option<&Stage>| {
-            matches!(stage, Some(Stage::Onnx { is_interp: false, .. }))
+            matches!(
+                stage,
+                Some(Stage::Onnx {
+                    is_interp: false,
+                    ..
+                })
+            )
         };
         regular_onnx(index.checked_sub(1).and_then(|i| self.stages.get(i)))
             || regular_onnx(self.stages.get(index + 1))
     }
 
     pub fn store_mvutensils_cpu_boundary_copy(&mut self, w: i32, h: i32, rgba: &[u8]) {
-        let need = (w.max(0) as usize).saturating_mul(h.max(0) as usize).saturating_mul(4);
+        let need = (w.max(0) as usize)
+            .saturating_mul(h.max(0) as usize)
+            .saturating_mul(4);
         if rgba.len() != need {
             self.mvutensils_cpu_boundary_size = None;
             return;
@@ -1090,16 +1152,22 @@ impl FilterChain {
     /// session teardown. OpenGL must release its imported memory object before
     /// the owning DirectML allocation is dropped.
     pub fn prepare_gpu_transition(&mut self, gc: &mut GlContext) {
-        self.prepare_gpu_transition_except_interp(gc,None);
+        self.prepare_gpu_transition_except_interp(gc, None);
     }
-    pub fn prepare_gpu_transition_except_interp(&mut self,gc:&mut GlContext,retained:Option<usize>) {
+    pub fn prepare_gpu_transition_except_interp(
+        &mut self,
+        gc: &mut GlContext,
+        retained: Option<usize>,
+    ) {
         gc.finish();
         for stage in &mut self.stages {
             if let Stage::Dlssnr { stage } = stage {
                 stage.reset();
             }
             if let Stage::Onnx { stage, .. } = stage {
-                if retained==Some(Arc::as_ptr(stage)as usize){continue;}
+                if retained == Some(Arc::as_ptr(stage) as usize) {
+                    continue;
+                }
                 let mut stage = stage.lock().unwrap_or_else(|poisoned| {
                     log::error!("onnx-stage-lock-poisoned: action=recover-for-gpu-retirement");
                     poisoned.into_inner()
@@ -1165,7 +1233,9 @@ impl FilterChain {
                     if stage
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .provider.is_native_pack() == false =>
+                        .provider
+                        .is_native_pack()
+                        == false =>
                 {
                     Some((
                         index,
@@ -1221,14 +1291,18 @@ impl FilterChain {
         }
     }
 
-    pub fn reset_backend_runtime_state(&mut self) {self.reset_backend_runtime_state_except_interp(None);}
-    pub fn reset_backend_runtime_state_except_interp(&mut self,retained:Option<usize>) {
+    pub fn reset_backend_runtime_state(&mut self) {
+        self.reset_backend_runtime_state_except_interp(None);
+    }
+    pub fn reset_backend_runtime_state_except_interp(&mut self, retained: Option<usize>) {
         for stage in &mut self.stages {
             if let Stage::Dlssnr { stage } = stage {
                 stage.reset();
             }
             if let Stage::Onnx { stage, .. } = stage {
-                if retained==Some(Arc::as_ptr(stage)as usize){continue;}
+                if retained == Some(Arc::as_ptr(stage) as usize) {
+                    continue;
+                }
                 stage.lock().unwrap().reset_backend_runtime_state();
             }
         }
@@ -1241,9 +1315,11 @@ impl FilterChain {
     pub fn post_shaders_with_metric_labels(&self) -> Vec<(String, Rc<UserShader>)> {
         // Avoid acquiring ONNX provider locks merely to discover that there
         // are no post shaders while the interpolation worker is inferring.
-        if !self.stages.iter().any(|stage| {
-            matches!(stage, Stage::Glsl { shader, .. } if shader.is_post)
-        }) {
+        if !self
+            .stages
+            .iter()
+            .any(|stage| matches!(stage, Stage::Glsl { shader, .. } if shader.is_post))
+        {
             return Vec::new();
         }
         let metric_names = self
@@ -1292,7 +1368,11 @@ impl FilterChain {
     /// bridge is not built yet. Never blocks (a busy stage reports false).
     pub fn neoarc_interp_bridge_pending(&self) -> bool {
         self.stages.iter().any(|st| match st {
-            Stage::Onnx { stage, is_interp: true, .. } => stage
+            Stage::Onnx {
+                stage,
+                is_interp: true,
+                ..
+            } => stage
                 .try_lock()
                 .map(|stage| stage.neoarc_interp_bridge_pending())
                 .unwrap_or(false),
@@ -1301,7 +1381,9 @@ impl FilterChain {
     }
 
     pub fn interp_metric_name(&self) -> Option<String> {
-        self.stages.iter().find(|stage| stage.is_interp())
+        self.stages
+            .iter()
+            .find(|stage| stage.is_interp())
             .map(Stage::metrics_name)
     }
 
@@ -1607,17 +1689,31 @@ impl FilterChain {
 
     /// Only an identical, already-validated interpolation stage and exact
     /// enabled input prefix can retain its compiled GL bridge across post edits.
-    pub fn retained_neoarc_interp_for_edit(&self,old_specs:&[StageSpec],next:&Self,next_specs:&[StageSpec])->Option<usize> {
-        let index=self.interp_index()?;
-        if next.interp_index()!=Some(index){return None;}
-        let old:Vec<_>=old_specs.iter().filter(|s|s.enabled).collect();
-        let new:Vec<_>=next_specs.iter().filter(|s|s.enabled).collect();
-        if old.len()!=self.stages.len()||new.len()!=next.stages.len()
-            ||old.get(..=index)!=new.get(..=index){return None;}
-        match(&self.stages[index],&next.stages[index]) {
-            (Stage::Onnx{stage:a,..},Stage::Onnx{stage:b,..})if Arc::ptr_eq(a,b)=>{
-                a.lock().ok()?.can_retain_neoarc_interp().then_some(Arc::as_ptr(a)as usize)
-            },_=>None
+    pub fn retained_neoarc_interp_for_edit(
+        &self,
+        old_specs: &[StageSpec],
+        next: &Self,
+        next_specs: &[StageSpec],
+    ) -> Option<usize> {
+        let index = self.interp_index()?;
+        if next.interp_index() != Some(index) {
+            return None;
+        }
+        let old: Vec<_> = old_specs.iter().filter(|s| s.enabled).collect();
+        let new: Vec<_> = next_specs.iter().filter(|s| s.enabled).collect();
+        if old.len() != self.stages.len()
+            || new.len() != next.stages.len()
+            || old.get(..=index) != new.get(..=index)
+        {
+            return None;
+        }
+        match (&self.stages[index], &next.stages[index]) {
+            (Stage::Onnx { stage: a, .. }, Stage::Onnx { stage: b, .. }) if Arc::ptr_eq(a, b) => a
+                .lock()
+                .ok()?
+                .can_retain_neoarc_interp()
+                .then_some(Arc::as_ptr(a) as usize),
+            _ => None,
         }
     }
 
@@ -1709,12 +1805,11 @@ impl FilterChain {
                 stage,
                 is_interp: false,
                 ..
-            }) => {
-                stage
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .provider.is_native_pack()
-            }
+            }) => stage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .provider
+                .is_native_pack(),
             _ => false,
         };
         if !first_is_neoamd {
@@ -1772,7 +1867,13 @@ impl FilterChain {
                 let has_mvutensils = self.mvutensils_stage().is_some();
                 let pre = if has_mvutensils {
                     self.process_range_with_frame_tick(
-                        gc, input, out_size, 0, interp_index, None, false,
+                        gc,
+                        input,
+                        out_size,
+                        0,
+                        interp_index,
+                        None,
+                        false,
                     )?
                 } else {
                     self.process_range(gc, input, out_size, 0, interp_index, None)?
@@ -1784,10 +1885,14 @@ impl FilterChain {
                         let frame_count = stage.interp_frames();
                         let frames =
                             std::iter::repeat_n(rgb.as_slice(), frame_count).collect::<Vec<_>>();
-                        let result = if stage.supports_neoarc_interp_stream() && stage.supports_interp_gpu() {
+                        let result = if stage.supports_neoarc_interp_stream()
+                            && stage.supports_interp_gpu()
+                        {
                             // Live GL bindings need real history and run their own canonical validation.
                             // Exercise the downstream chain now without compiling the host-only RGB route.
-                            log::info!("neoarc-switch-warmup: defer interpolation to first live GL pair");
+                            log::info!(
+                                "neoarc-switch-warmup: defer interpolation to first live GL pair"
+                            );
                             (pre.w(), pre.h(), rgb.clone())
                         } else {
                             stage.process_interp(pre.w(), pre.h(), &frames, 0.5)?
@@ -1799,11 +1904,28 @@ impl FilterChain {
                             && stage.supports_neoamd_interp_shared_rgba8()
                         {
                             let rgba = gc.download_rgba8(pre);
-                            let live_frames = std::iter::repeat_n(rgba.as_slice(), frame_count).collect::<Vec<_>>();
+                            let live_frames = std::iter::repeat_n(rgba.as_slice(), frame_count)
+                                .collect::<Vec<_>>();
                             for pass in 1..=3 {
-                                if let Some(shared) = stage.prepare_neoamd_interp_stream_shared_rgba8(pre.w(), pre.h(), &live_frames)? {
-                                    stage.run_neoamd_interp_stream_phase_shared_rgba8(pre.w(), pre.h(), frame_count, 0.5, shared)?;
-                                    log::debug!("neortx-interp-live-prime: pass={pass} size={}x{} route=shared-rgba8",pre.w(),pre.h());
+                                if let Some(shared) = stage
+                                    .prepare_neoamd_interp_stream_shared_rgba8(
+                                        pre.w(),
+                                        pre.h(),
+                                        &live_frames,
+                                    )?
+                                {
+                                    stage.run_neoamd_interp_stream_phase_shared_rgba8(
+                                        pre.w(),
+                                        pre.h(),
+                                        frame_count,
+                                        0.5,
+                                        shared,
+                                    )?;
+                                    log::debug!(
+                                        "neortx-interp-live-prime: pass={pass} size={}x{} route=shared-rgba8",
+                                        pre.w(),
+                                        pre.h()
+                                    );
                                 }
                             }
                         }
@@ -2076,7 +2198,13 @@ impl FilterChain {
         if self.dml_vulkan_image_handoff_disabled || width <= 0 || height <= 0 {
             return Ok(None);
         }
-        if !matches!(self.stages.first(), Some(Stage::Onnx { is_interp: false, .. })) {
+        if !matches!(
+            self.stages.first(),
+            Some(Stage::Onnx {
+                is_interp: false,
+                ..
+            })
+        ) {
             return Ok(None);
         }
         let mut shaders = Vec::new();
@@ -2096,7 +2224,9 @@ impl FilterChain {
         let Stage::Onnx { name, stage, .. } = &self.stages[0] else {
             return Ok(None);
         };
-        let mut stage = stage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stage = stage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if stage.provider != OnnxProvider::DirectML {
             return Ok(None);
         }
@@ -2110,7 +2240,10 @@ impl FilterChain {
                 let shared = stage.process_rgba8_dml_shared_output(width, height, rgba)?;
                 match shared {
                     Some((shared, _)) => {
-                        let refs = shaders.iter().map(|shader| shader.as_ref()).collect::<Vec<_>>();
+                        let refs = shaders
+                            .iter()
+                            .map(|shader| shader.as_ref())
+                            .collect::<Vec<_>>();
                         vulkan_multipass::process_d3d12_nchw_sequence_to_shared_rgba(
                             u64::from_le_bytes(shared.luid),
                             &refs,
@@ -2180,7 +2313,12 @@ impl FilterChain {
         if shaders.len() != self.stages.len() - 1 {
             return Ok(None);
         }
-        let Some(Stage::Onnx { stage, is_interp: false, .. }) = self.stages.first() else {
+        let Some(Stage::Onnx {
+            stage,
+            is_interp: false,
+            ..
+        }) = self.stages.first()
+        else {
             return Ok(None);
         };
         let shared = stage
@@ -2350,7 +2488,8 @@ impl FilterChain {
             // Let the ordinary GPU chain own over-limit DirectML temporal input so
             // its Spline36 1080p safety cap is applied before this first stage.
             // Returning None only bypasses this specialized raw-RGBA fast path.
-            if stage.is_directml_temporal_filter() && directml_temporal_limited_size(w, h).is_some() {
+            if stage.is_directml_temporal_filter() && directml_temporal_limited_size(w, h).is_some()
+            {
                 return Ok(None);
             }
             stage.prepare_tensorrt_input_shape(w, h);
@@ -2380,15 +2519,16 @@ impl FilterChain {
                         texture
                     } else {
                         let (ow, oh, out) = stage.process_rgba8_native_output(w, h, rgba)?;
-                host_output_bytes += out.len();
+                        host_output_bytes += out.len();
                         gc.upload_rgba8(ow, oh, &out)
                     }
-                } else if let Some((_ow, _oh, texture)) = stage.process_rgba8_gpu_output(gc, w, h, rgba)
+                } else if let Some((_ow, _oh, texture)) =
+                    stage.process_rgba8_gpu_output(gc, w, h, rgba)
                 {
                     texture
                 } else {
                     let (ow, oh, out) = stage.process_rgba8_native_output(w, h, rgba)?;
-                host_output_bytes += out.len();
+                    host_output_bytes += out.len();
                     gc.upload_rgba8(ow, oh, &out)
                 }
             } else if stage.should_try_tensorrt_gpu_texture(w, h) {
@@ -2397,10 +2537,11 @@ impl FilterChain {
                     texture
                 } else {
                     let (ow, oh, out) = stage.process_rgba8_native_output(w, h, rgba)?;
-                host_output_bytes += out.len();
+                    host_output_bytes += out.len();
                     gc.upload_rgba8(ow, oh, &out)
                 }
-            } else if let Some((_ow, _oh, texture)) = stage.process_rgba8_gpu_output(gc, w, h, rgba) {
+            } else if let Some((_ow, _oh, texture)) = stage.process_rgba8_gpu_output(gc, w, h, rgba)
+            {
                 texture
             } else {
                 let (ow, oh, out) = stage.process_rgba8_native_output(w, h, rgba)?;
@@ -2410,8 +2551,13 @@ impl FilterChain {
             if stage.complete_tensorrt_input_shape(w, h) {
                 super::onnx_stage::mark_tensorrt_model_completed(&stage.name);
             }
-            stage.log_image_pipeline((w, h), rgba.len(), (tex.w(), tex.h()),
-                host_output_bytes, t0.elapsed().as_secs_f64() * 1000.0);
+            stage.log_image_pipeline(
+                (w, h),
+                rgba.len(),
+                (tex.w(), tex.h()),
+                host_output_bytes,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
             let metrics_name = format!("{name} [{}]", stage.metrics_provider_label());
             (tex, metrics_name)
         };
@@ -2569,14 +2715,38 @@ impl FilterChain {
 
     /// Safe suffix for preparing the normal renderer before its output clock.
     /// Deferred OUTPUT/SCALED hooks retain their original after-resize order.
-    pub fn can_prepare_interp_gpu_post(&self,start:usize)->bool{
-        start<=self.stages.len()&&!(vulkan_multipass::production_requested()&&crate::render::vulkan_gpu::production_selected_luid().is_some())&&self.stages.iter().skip(start).all(|s|match s{Stage::Glsl{shader,..}=>!shader.display_hz,Stage::Slangp{..}=>true,_=>false})
+    pub fn can_prepare_interp_gpu_post(&self, start: usize) -> bool {
+        start <= self.stages.len()
+            && !(vulkan_multipass::production_requested()
+                && crate::render::vulkan_gpu::production_selected_luid().is_some())
+            && self.stages.iter().skip(start).all(|s| match s {
+                Stage::Glsl { shader, .. } => !shader.display_hz,
+                Stage::Slangp { .. } => true,
+                _ => false,
+            })
     }
     /// Hidden diagnostic equivalent of normal chain, resize and OUTPUT hooks.
-    pub fn diagnostic_interp_gpu_suffix(&mut self,gc:&mut GlContext,input:GpuTex,out_size:(i32,i32))->Result<GpuTex>{
-        anyhow::ensure!(self.can_prepare_interp_gpu_post(0),"diagnostic post range not eligible");
-        let main=self.process_from(gc,input,out_size,0,None)?;let mut output=super::scaler::resample(gc,main,out_size.0,out_size.1,super::scaler::Kernel::Spline36)?;
-        for(_,shader)in self.post_shaders_with_metric_labels(){output=super::glsl_engine::GlslEngine::run_post_with_main(gc,&shader,main,output)?;}
+    pub fn diagnostic_interp_gpu_suffix(
+        &mut self,
+        gc: &mut GlContext,
+        input: GpuTex,
+        out_size: (i32, i32),
+    ) -> Result<GpuTex> {
+        anyhow::ensure!(
+            self.can_prepare_interp_gpu_post(0),
+            "diagnostic post range not eligible"
+        );
+        let main = self.process_from(gc, input, out_size, 0, None)?;
+        let mut output = super::scaler::resample(
+            gc,
+            main,
+            out_size.0,
+            out_size.1,
+            super::scaler::Kernel::Spline36,
+        )?;
+        for (_, shader) in self.post_shaders_with_metric_labels() {
+            output = super::glsl_engine::GlslEngine::run_post_with_main(gc, &shader, main, output)?;
+        }
         Ok(output)
     }
 
@@ -3704,8 +3874,13 @@ impl FilterChain {
                     if stage.complete_tensorrt_input_shape(input_size.0, input_size.1) {
                         super::onnx_stage::mark_tensorrt_model_completed(&stage.name);
                     }
-                    stage.log_image_pipeline(input_size, host_input_bytes, (cur.w(), cur.h()),
-                        host_output_bytes, stage_started.elapsed().as_secs_f64() * 1000.0);
+                    stage.log_image_pipeline(
+                        input_size,
+                        host_input_bytes,
+                        (cur.w(), cur.h()),
+                        host_output_bytes,
+                        stage_started.elapsed().as_secs_f64() * 1000.0,
+                    );
                 }
             }
             if let (Some(t0), Some(p)) = (t0, probe.as_deref_mut()) {

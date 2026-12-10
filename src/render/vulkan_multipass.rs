@@ -6183,7 +6183,9 @@ pub fn process_d3d12_nchw_sequence_to_shared_rgba(
 ) -> Result<Option<MultiPassSharedRgbaResult>> {
     if shaders.len() < 2
         || !production_requested()
-        || shaders.iter().any(|shader| !production_shader_admitted(shader))
+        || shaders
+            .iter()
+            .any(|shader| !production_shader_admitted(shader))
     {
         return Ok(None);
     }

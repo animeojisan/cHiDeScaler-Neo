@@ -24,18 +24,18 @@ pub mod platform {
     pub mod win32;
 }
 pub mod render {
-    pub(crate) mod interp_timing;
-    pub mod chain;
     pub mod capture_gpu;
-    pub(crate) mod dml_gl_bridge;
+    pub mod chain;
     pub mod cuda_interop;
     pub mod dlssnr_backend;
     pub mod dlssnr_stage;
+    pub(crate) mod dml_gl_bridge;
     pub mod flow;
     pub mod flow_kari;
     pub mod flow_sigma;
     pub mod gl;
     pub mod glsl_engine;
+    pub(crate) mod interp_timing;
     pub mod mpv;
     pub mod mvutensils_neo;
     pub mod neoamd_backend;
@@ -44,6 +44,7 @@ pub mod render {
     pub mod onnx_backend;
     pub mod onnx_stage;
     pub mod scaler;
+    pub mod scene_gate;
     pub mod slangp;
     pub mod vulkan_gpu;
     pub mod vulkan_multipass;

@@ -40,16 +40,16 @@ pub struct GpuTex {
     pub key: TexKey,
     /// Storage identity, retained across pool reuse but never GL-name reuse.
     /// Zero means externally owned/unknown and must not key an interop cache.
-    pub allocation_id:u64,
+    pub allocation_id: u64,
     /// mpv user-shader pixel phase waiting to be corrected by the next scale.
     /// This is metadata only; pooled storage identity remains TexKey-based.
     pub offset_x: f32,
     pub offset_y: f32,
 }
 
-fn next_texture_allocation_id()->u64{
-    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)
+fn next_texture_allocation_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -164,7 +164,7 @@ pub struct GlContext {
     interp_upload_ring_next: usize,
     capture_gpu_bridge: Option<super::capture_gpu::Bridge>,
     dml_shared_images: Vec<super::dml_gl_bridge::SharedImage>,
-    dml_interp_images: HashMap<u64,super::dml_gl_bridge::SharedImage>,
+    dml_interp_images: HashMap<u64, super::dml_gl_bridge::SharedImage>,
     external_neoflow_state: ExternalNeoFlowState,
     fbo: glow::Framebuffer,
     pub quad_vao: glow::VertexArray,
@@ -580,6 +580,34 @@ impl GlContext {
             self.gl.delete_sync(fence);
         }
         Ok(())
+    }
+
+    /// v1009: non-blocking form of `wait_external_buffer_idle`. Returns true
+    /// once the last GL read of `key` has retired (or there is none).
+    pub fn poll_external_buffer_idle(&mut self, key: u64) -> Result<bool, String> {
+        let Some(import) = self.external_imports.get_mut(&key) else {
+            return Ok(true);
+        };
+        let Some(fence) = import.read_fence.take() else {
+            return Ok(true);
+        };
+        unsafe {
+            let status = self
+                .gl
+                .client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, 0);
+            if status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED {
+                self.gl.delete_sync(fence);
+                return Ok(true);
+            }
+            if status == glow::WAIT_FAILED {
+                self.gl.delete_sync(fence);
+                return Err("OpenGL shared-buffer fence failed".into());
+            }
+        }
+        if let Some(import) = self.external_imports.get_mut(&key) {
+            import.read_fence = Some(fence);
+        }
+        Ok(false)
     }
 
     /// Convert an imported NCHW FP16 buffer to a regular pooled RGBA8 texture.
@@ -1728,7 +1756,8 @@ impl GlContext {
             let t = GpuTex {
                 tex,
                 key,
-                allocation_id: next_texture_allocation_id(), offset_x: 0.0,
+                allocation_id: next_texture_allocation_id(),
+                offset_x: 0.0,
                 offset_y: 0.0,
             };
             self.tracked.push(t);
@@ -1830,7 +1859,8 @@ impl GlContext {
                     ring.push(GpuTex {
                         tex,
                         key,
-                        allocation_id: next_texture_allocation_id(), offset_x: 0.0,
+                        allocation_id: next_texture_allocation_id(),
+                        offset_x: 0.0,
                         offset_y: 0.0,
                     });
                 }
@@ -2086,7 +2116,8 @@ impl GlContext {
                     comps: 4,
                     dtype,
                 },
-                allocation_id: next_texture_allocation_id(), offset_x: 0.0,
+                allocation_id: next_texture_allocation_id(),
+                offset_x: 0.0,
                 offset_y: 0.0,
             }
         };
@@ -2097,11 +2128,16 @@ impl GlContext {
     /// Move a frame-owned image into bounded persistent storage without a copy.
     /// Provider/history-owned images must use an explicit GPU copy instead.
     pub fn park_transient_texture(&mut self, key: &str, image: GpuTex) -> Result<GpuTex, String> {
-        let index = self.tracked.iter().position(|item|item.tex==image.tex)
-            .ok_or_else(||"image is not owned by the transient frame".to_string())?;
+        let index = self
+            .tracked
+            .iter()
+            .position(|item| item.tex == image.tex)
+            .ok_or_else(|| "image is not owned by the transient frame".to_string())?;
         self.tracked.swap_remove(index);
-        if let Some(previous)=self.persist.insert(key.to_string(),image) {
-            if previous.tex!=image.tex {self.recycle(previous);}
+        if let Some(previous) = self.persist.insert(key.to_string(), image) {
+            if previous.tex != image.tex {
+                self.recycle(previous);
+            }
         }
         Ok(image)
     }
@@ -2178,7 +2214,8 @@ impl GlContext {
                         comps: 4,
                         dtype: Dtype::U8,
                     },
-                    allocation_id: next_texture_allocation_id(), offset_x: 0.0,
+                    allocation_id: next_texture_allocation_id(),
+                    offset_x: 0.0,
                     offset_y: 0.0,
                 }
             };
@@ -2331,17 +2368,31 @@ void main(){
     /// Rotate NeoArc's CPU-visible midframes over dedicated textures. The
     /// general pool can recycle the just-presented texture on the next slot,
     /// forcing Intel GL to wait before writing it again.
-    pub fn upload_rgb8_interp_ring(&mut self, w: i32, h: i32, data: &[u8]) -> Result<GpuTex, String> {
-        let expected = usize::try_from(w).ok()
+    pub fn upload_rgb8_interp_ring(
+        &mut self,
+        w: i32,
+        h: i32,
+        data: &[u8],
+    ) -> Result<GpuTex, String> {
+        let expected = usize::try_from(w)
+            .ok()
             .and_then(|w| usize::try_from(h).ok().and_then(|h| w.checked_mul(h)))
             .and_then(|pixels| pixels.checked_mul(3))
             .ok_or_else(|| "interpolation upload size overflow".to_string())?;
         if w <= 0 || h <= 0 || data.len() != expected {
             return Err("invalid interpolation RGB8 frame".into());
         }
-        let key = TexKey { w, h, d: 1, comps: 3, dtype: Dtype::U8 };
+        let key = TexKey {
+            w,
+            h,
+            d: 1,
+            comps: 3,
+            dtype: Dtype::U8,
+        };
         if let Some(existing) = self.interp_upload_ring_key {
-            if existing != key { return Err("interpolation upload geometry changed".into()); }
+            if existing != key {
+                return Err("interpolation upload geometry changed".into());
+            }
         } else {
             let gl = &self.gl;
             let mut ring: Vec<GpuTex> = Vec::with_capacity(8);
@@ -2351,29 +2402,72 @@ void main(){
                     let tex = match gl.create_texture() {
                         Ok(texture) => texture,
                         Err(error) => {
-                            for allocated in ring.drain(..) { gl.delete_texture(allocated.tex); }
+                            for allocated in ring.drain(..) {
+                                gl.delete_texture(allocated.tex);
+                            }
                             return Err(error.to_string());
                         }
                     };
                     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gl.tex_image_2d(glow::TEXTURE_2D, 0, internal, w, h, 0, format, ty,
-                        glow::PixelUnpackData::Slice(None));
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                    ring.push(GpuTex { tex, key, allocation_id: next_texture_allocation_id(), offset_x: 0.0, offset_y: 0.0 });
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        internal,
+                        w,
+                        h,
+                        0,
+                        format,
+                        ty,
+                        glow::PixelUnpackData::Slice(None),
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::NEAREST as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::NEAREST as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_S,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_T,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    ring.push(GpuTex {
+                        tex,
+                        key,
+                        allocation_id: next_texture_allocation_id(),
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                    });
                 }
             }
             self.interp_upload_ring = ring;
             self.interp_upload_ring_key = Some(key);
         }
-        let texture = self.interp_upload_ring[self.interp_upload_ring_next % self.interp_upload_ring.len()];
+        let texture =
+            self.interp_upload_ring[self.interp_upload_ring_next % self.interp_upload_ring.len()];
         self.interp_upload_ring_next += 1;
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture.tex));
-            self.gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w, h,
-                glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data)));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                w,
+                h,
+                glow::RGB,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(data)),
+            );
         }
         Ok(texture)
     }
@@ -2479,7 +2573,9 @@ void main(){
             match self.download_rgba8_pbo(t, rgba) {
                 Ok(()) => return true,
                 Err(error) => {
-                    log::warn!("pbo-readback-disabled: reason={error}; fallback=glReadPixels-client");
+                    log::warn!(
+                        "pbo-readback-disabled: reason={error}; fallback=glReadPixels-client"
+                    );
                     self.readback_pbo_disabled = true;
                     self.release_readback_pbo();
                 }
@@ -2492,7 +2588,8 @@ void main(){
     fn release_readback_pbo(&mut self) {
         if let Some(pbo) = self.readback_pbo.take() {
             unsafe {
-                self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.buffer));
+                self.gl
+                    .bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.buffer));
                 self.gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
                 self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                 self.gl.delete_buffer(pbo.buffer);
@@ -2514,13 +2611,21 @@ void main(){
                 let buffer = gl.create_buffer().map_err(|e| format!("create: {e}"))?;
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
                 let flags = glow::MAP_READ_BIT | glow::MAP_PERSISTENT_BIT | glow::MAP_COHERENT_BIT;
-                gl.buffer_storage(glow::PIXEL_PACK_BUFFER, bytes as i32, None, flags | glow::CLIENT_STORAGE_BIT);
+                gl.buffer_storage(
+                    glow::PIXEL_PACK_BUFFER,
+                    bytes as i32,
+                    None,
+                    flags | glow::CLIENT_STORAGE_BIT,
+                );
                 let ptr = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, bytes as i32, flags);
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                 let error = gl.get_error();
                 if ptr.is_null() || error != glow::NO_ERROR {
                     gl.delete_buffer(buffer);
-                    return Err(format!("storage/map error=0x{error:04x} null={}", ptr.is_null()));
+                    return Err(format!(
+                        "storage/map error=0x{error:04x} null={}",
+                        ptr.is_null()
+                    ));
                 }
                 self.readback_pbo = Some(ReadbackPbo { buffer, bytes, ptr });
                 log::info!("pbo-readback-ready: bytes={bytes} size={w}x{h}");
@@ -2814,7 +2919,7 @@ void main(){
                     0,
                     format,
                     ty,
-                    glow::PixelUnpackData::Slice(if data.is_empty(){None}else{Some(data)}),
+                    glow::PixelUnpackData::Slice(if data.is_empty() { None } else { Some(data) }),
                 );
             } else {
                 gl.tex_image_2d(
@@ -2826,7 +2931,7 @@ void main(){
                     0,
                     format,
                     ty,
-                    glow::PixelUnpackData::Slice(if data.is_empty(){None}else{Some(data)}),
+                    glow::PixelUnpackData::Slice(if data.is_empty() { None } else { Some(data) }),
                 );
             }
             let f = if filter_linear {
@@ -2850,7 +2955,8 @@ void main(){
                     comps,
                     dtype,
                 },
-                allocation_id: next_texture_allocation_id(), offset_x: 0.0,
+                allocation_id: next_texture_allocation_id(),
+                offset_x: 0.0,
                 offset_y: 0.0,
             }
         };
@@ -2883,12 +2989,17 @@ void main(){
     pub fn recycle(&mut self, t: GpuTex) {
         // Persistent images are owned by `persist`, never by the transient
         // pool. In particular a displayed fractional tail can outlive a swap.
-        if self.is_persistent(t) { return; }
+        if self.is_persistent(t) {
+            return;
+        }
         if self
             .capture_upload_ring
             .iter()
             .any(|capture| capture.tex == t.tex)
-            || self.interp_upload_ring.iter().any(|interp| interp.tex == t.tex)
+            || self
+                .interp_upload_ring
+                .iter()
+                .any(|interp| interp.tex == t.tex)
         {
             return;
         }
@@ -3179,7 +3290,11 @@ void main(){
     /// v990: bounded wait for a submitted command fence (flushes first). On
     /// success the token is consumed, so a later `poll_commands_fence` returns
     /// true immediately. A timeout leaves the token pending for normal polling.
-    pub fn wait_commands_fence(&mut self, token: u64, timeout: std::time::Duration) -> Result<bool, String> {
+    pub fn wait_commands_fence(
+        &mut self,
+        token: u64,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
         let Some(fence) = self.command_fences.get(&token).copied() else {
             return Ok(true);
         };
@@ -3478,31 +3593,110 @@ fn bytemuck_cast_slice_mut(v: &mut [f32]) -> &mut [u8] {
 }
 
 impl GlContext {
-    pub fn capture_gpu_copy(&mut self,view:&crate::capture::wgc_gpu::View,w:i32,h:i32)->anyhow::Result<GpuTex> {
-        let mut bridge=match self.capture_gpu_bridge.take(){Some(b)if b.matches(view)=>b,_=>super::capture_gpu::Bridge::new(self.gl.clone(),view)?};
-        let result=bridge.copy(self,view,w,h);
-        if result.is_ok(){self.capture_gpu_bridge=Some(bridge);}
+    pub fn capture_gpu_copy(
+        &mut self,
+        view: &crate::capture::wgc_gpu::View,
+        w: i32,
+        h: i32,
+    ) -> anyhow::Result<GpuTex> {
+        let mut bridge = match self.capture_gpu_bridge.take() {
+            Some(b) if b.matches(view) => b,
+            _ => super::capture_gpu::Bridge::new(self.gl.clone(), view)?,
+        };
+        let result = bridge.copy(self, view, w, h);
+        if result.is_ok() {
+            self.capture_gpu_bridge = Some(bridge);
+        }
         result
     }
 }
 
-impl GlContext{
-    pub(crate) fn register_dml_interp_image(&mut self,key:u64,source:&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,w:i32,h:i32)->anyhow::Result<()>{let image=super::dml_gl_bridge::SharedImage::new(self.gl.clone(),source,w,h)?;self.dml_interp_images.insert(key,image);Ok(())}
-    pub(crate) fn has_dml_interp_image(&self,key:u64)->bool{self.dml_interp_images.contains_key(&key)}
-    pub(crate) fn clear_dml_interp_image(&mut self,key:u64){self.dml_interp_images.remove(&key);}
-    pub(crate) fn copy_dml_interp_image(&mut self,key:u64,w:i32,h:i32)->anyhow::Result<GpuTex>{let mut image=self.dml_interp_images.remove(&key).ok_or_else(||anyhow::anyhow!("DML interpolation image retired"))?;let result=image.copy(self,w,h);self.dml_interp_images.insert(key,image);result}
-    pub(crate) fn upload_dml_d3d11(&mut self,source:&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,input:GpuTex)->anyhow::Result<()>{
-        let mut cache=std::mem::take(&mut self.dml_shared_images);
-        let result=(||{let mut image=if let Some(i)=cache.iter().position(|v|v.matches(source)){cache.remove(i)}else{super::dml_gl_bridge::SharedImage::new(self.gl.clone(),source,input.w(),input.h())?};let result=image.upload(self,input);cache.push(image);result})();
-        while cache.len()>1&&(cache.len()>16||cache.iter().map(|v|v.bytes).sum::<usize>()>128*1024*1024){cache.remove(0);}
-        self.dml_shared_images=cache;result
+impl GlContext {
+    pub(crate) fn register_dml_interp_image(
+        &mut self,
+        key: u64,
+        source: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        w: i32,
+        h: i32,
+    ) -> anyhow::Result<()> {
+        let image = super::dml_gl_bridge::SharedImage::new(self.gl.clone(), source, w, h)?;
+        self.dml_interp_images.insert(key, image);
+        Ok(())
     }
-    pub(crate) fn copy_dml_d3d11(&mut self,source:&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,w:i32,h:i32)->anyhow::Result<(GpuTex,bool)>{
-        let mut cache=std::mem::take(&mut self.dml_shared_images);
-        let fresh=!cache.iter().any(|v|v.matches(source));
-        let mut image=if let Some(i)=cache.iter().position(|v|v.matches(source)){cache.remove(i)}else{super::dml_gl_bridge::SharedImage::new(self.gl.clone(),source,w,h)?};
-        let result=image.copy(self,w,h);if result.is_ok(){cache.push(image);}
-        while cache.len()>1&&(cache.len()>16||cache.iter().map(|v|v.bytes).sum::<usize>()>128*1024*1024){cache.remove(0);}
-        self.dml_shared_images=cache;result.map(|texture|(texture,fresh))
+    pub(crate) fn has_dml_interp_image(&self, key: u64) -> bool {
+        self.dml_interp_images.contains_key(&key)
+    }
+    pub(crate) fn clear_dml_interp_image(&mut self, key: u64) {
+        self.dml_interp_images.remove(&key);
+    }
+    pub(crate) fn copy_dml_interp_image(
+        &mut self,
+        key: u64,
+        w: i32,
+        h: i32,
+    ) -> anyhow::Result<GpuTex> {
+        let mut image = self
+            .dml_interp_images
+            .remove(&key)
+            .ok_or_else(|| anyhow::anyhow!("DML interpolation image retired"))?;
+        let result = image.copy(self, w, h);
+        self.dml_interp_images.insert(key, image);
+        result
+    }
+    pub(crate) fn upload_dml_d3d11(
+        &mut self,
+        source: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        input: GpuTex,
+    ) -> anyhow::Result<()> {
+        let mut cache = std::mem::take(&mut self.dml_shared_images);
+        let result = (|| {
+            let mut image = if let Some(i) = cache.iter().position(|v| v.matches(source)) {
+                cache.remove(i)
+            } else {
+                super::dml_gl_bridge::SharedImage::new(
+                    self.gl.clone(),
+                    source,
+                    input.w(),
+                    input.h(),
+                )?
+            };
+            let result = image.upload(self, input);
+            cache.push(image);
+            result
+        })();
+        while cache.len() > 1
+            && (cache.len() > 16
+                || cache.iter().map(|v| v.bytes).sum::<usize>() > 128 * 1024 * 1024)
+        {
+            cache.remove(0);
+        }
+        self.dml_shared_images = cache;
+        result
+    }
+    pub(crate) fn copy_dml_d3d11(
+        &mut self,
+        source: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        w: i32,
+        h: i32,
+    ) -> anyhow::Result<(GpuTex, bool)> {
+        let mut cache = std::mem::take(&mut self.dml_shared_images);
+        let fresh = !cache.iter().any(|v| v.matches(source));
+        let mut image = if let Some(i) = cache.iter().position(|v| v.matches(source)) {
+            cache.remove(i)
+        } else {
+            super::dml_gl_bridge::SharedImage::new(self.gl.clone(), source, w, h)?
+        };
+        let result = image.copy(self, w, h);
+        if result.is_ok() {
+            cache.push(image);
+        }
+        while cache.len() > 1
+            && (cache.len() > 16
+                || cache.iter().map(|v| v.bytes).sum::<usize>() > 128 * 1024 * 1024)
+        {
+            cache.remove(0);
+        }
+        self.dml_shared_images = cache;
+        result.map(|texture| (texture, fresh))
     }
 }

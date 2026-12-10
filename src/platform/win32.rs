@@ -59,8 +59,11 @@ struct PanelGdiMirrorState {
 fn panel_fps_refresh_interval() -> std::time::Duration {
     static MS: OnceLock<u64> = OnceLock::new();
     std::time::Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("CHIDESCALER_PANEL_FPS_REFRESH_MS").ok()
-            .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(500).min(5000)
+        std::env::var("CHIDESCALER_PANEL_FPS_REFRESH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+            .min(5000)
     }))
 }
 
@@ -194,9 +197,7 @@ pub fn install_compositor_keepalive_input_passthrough(hwnd: isize) {
                 "compositor-keepalive-input-route: hwnd={hwnd:#x} mode=wndproc-hit-transparent styles=unchanged"
             );
         } else {
-            log::warn!(
-                "compositor-keepalive-input-route: hwnd={hwnd:#x} install=failed"
-            );
+            log::warn!("compositor-keepalive-input-route: hwnd={hwnd:#x} install=failed");
         }
     }
 }
@@ -243,13 +244,21 @@ unsafe extern "system" fn main_gui_caption_wndproc(
     }
     if msg == WM_SIZE && wparam.0 == SIZE_MINIMIZED as usize {
         let panel = panel_gdi_host_hwnd();
-        log::info!("panel-minimize: gui={:#x} panel={panel:#x} rect={:?}", hwnd.0 as isize, window_rect(panel));
+        log::info!(
+            "panel-minimize: gui={:#x} panel={panel:#x} rect={:?}",
+            hwnd.0 as isize,
+            window_rect(panel)
+        );
         if panel != 0 && is_window_visible(panel) {
             // Repaint after the shell has processed the minimize transition.
             // Include the mirror child, which owns the actual control pixels.
             unsafe {
-                let _ = RedrawWindow(Some(HWND(panel as *mut _)), None, None,
-                    RDW_INVALIDATE | RDW_ALLCHILDREN);
+                let _ = RedrawWindow(
+                    Some(HWND(panel as *mut _)),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
             }
         }
     }
@@ -2194,10 +2203,16 @@ pub fn update_panel_gdi_mirror(
         let old = state.snapshot.clone();
         let only_fps_changed = !created
             && old.fps_tenths != snapshot.fps_tenths
-            && PanelGdiMirrorSnapshot { fps_tenths: old.fps_tenths, ..snapshot.clone() } == old;
+            && PanelGdiMirrorSnapshot {
+                fps_tenths: old.fps_tenths,
+                ..snapshot.clone()
+            } == old;
         if only_fps_changed {
             let now = std::time::Instant::now();
-            if state.last_fps_paint.is_some_and(|last| now.duration_since(last) < panel_fps_refresh_interval()) {
+            if state
+                .last_fps_paint
+                .is_some_and(|last| now.duration_since(last) < panel_fps_refresh_interval())
+            {
                 snapshot.fps_tenths = old.fps_tenths;
             } else {
                 state.last_fps_paint = Some(now);
@@ -2363,7 +2378,11 @@ pub fn refresh_panel_gdi_fps(present_fps: f64) {
         let Ok(mut state) = panel_gdi_mirror_state().lock() else {
             return;
         };
-        if state.hwnd == 0 || !is_window_valid(state.hwnd) || !state.snapshot.visible || state.snapshot.chip {
+        if state.hwnd == 0
+            || !is_window_valid(state.hwnd)
+            || !state.snapshot.visible
+            || state.snapshot.chip
+        {
             return;
         }
         let fps_tenths = (present_fps * 10.0).round() as i32;
@@ -2379,8 +2398,14 @@ pub fn refresh_panel_gdi_fps(present_fps: f64) {
         (state.hwnd, snapshot, dirty_rect)
     };
     let child = HWND(child_hwnd as *mut _);
-    let full_rect = RECT { left: 0, top: 0, right: snapshot.width.max(1), bottom: snapshot.height.max(1) };
-    let published = unsafe { publish_panel_gdi_region(child, &snapshot, dirty_rect.unwrap_or(full_rect)) };
+    let full_rect = RECT {
+        left: 0,
+        top: 0,
+        right: snapshot.width.max(1),
+        bottom: snapshot.height.max(1),
+    };
+    let published =
+        unsafe { publish_panel_gdi_region(child, &snapshot, dirty_rect.unwrap_or(full_rect)) };
     if !published {
         unsafe {
             let _ = RedrawWindow(Some(child), None, None, RDW_INVALIDATE);
@@ -3053,6 +3078,91 @@ pub fn window_input_passthrough(hwnd: isize) -> bool {
 }
 
 /// Move+resize without activation or z change.
+// v1011: the GUI thread registers the WGPU compositor backing layer that sits
+// (inset) underneath the native panel host. Engine-side panel moves then move
+// both windows in one DeferWindowPos batch so the backing layer never trails
+// the panel while the target window is being dragged. 0 = not registered.
+static PANEL_FOLLOW_ANCHOR_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn panel_anchor_sync_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("CHIDESCALER_PANEL_ANCHOR_SYNC")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        );
+        log::info!("panel-anchor-sync-policy: enabled={} (env CHIDESCALER_PANEL_ANCHOR_SYNC=off to disable)", on);
+        on
+    })
+}
+
+pub fn set_panel_follow_anchor(hwnd: isize) {
+    PANEL_FOLLOW_ANCHOR_HWND.store(hwnd, Ordering::Release);
+}
+
+/// Same inset rule as the GUI-side anchor placement (main.rs).
+pub fn panel_anchor_inset_rect(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let inset = if w > 12 && h > 12 { 5 } else { 1 };
+    (
+        x + inset,
+        y + inset,
+        (w - inset * 2).max(2),
+        (h - inset * 2).max(2),
+    )
+}
+
+/// Move the panel host and, when registered, its backing anchor together.
+/// Falls back to the plain panel move whenever anything is off.
+pub fn set_panel_rect_with_anchor(panel: isize, x: i32, y: i32, w: i32, h: i32) {
+    let anchor = PANEL_FOLLOW_ANCHOR_HWND.load(Ordering::Acquire);
+    if anchor == 0
+        || anchor == panel
+        || !panel_anchor_sync_enabled()
+        || !is_window_valid(anchor)
+        || !is_own_window(anchor)
+    {
+        set_window_rect(panel, x, y, w, h);
+        return;
+    }
+    let panel_size_changed = match window_rect(panel) {
+        Some((_, _, old_w, old_h)) => old_w != w || old_h != h,
+        None => true,
+    };
+    let (ax, ay, aw, ah) = panel_anchor_inset_rect(x, y, w, h);
+    let anchor_needs_move = window_rect(anchor) != Some((ax, ay, aw, ah));
+    let flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOZORDER;
+    let mut done = false;
+    unsafe {
+        if anchor_needs_move {
+            if let Ok(hdwp) = BeginDeferWindowPos(2) {
+                if let Ok(hdwp) =
+                    DeferWindowPos(hdwp, HWND(panel as *mut _), None, x, y, w, h, flags)
+                {
+                    if let Ok(hdwp) =
+                        DeferWindowPos(hdwp, HWND(anchor as *mut _), None, ax, ay, aw, ah, flags)
+                    {
+                        done = EndDeferWindowPos(hdwp).is_ok();
+                    }
+                }
+            }
+        }
+    }
+    if !done {
+        set_window_rect(panel, x, y, w, h);
+        if anchor_needs_move {
+            set_window_rect(anchor, ax, ay, aw, ah);
+        }
+        return;
+    }
+    if panel_size_changed && is_panel_gdi_host(panel) {
+        apply_panel_gdi_host_round_region(panel, w.max(1), h.max(1));
+    }
+}
+
 pub fn set_window_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     let panel_size_changed = if is_panel_gdi_host(hwnd) {
         match window_rect(hwnd) {
@@ -3701,6 +3811,22 @@ pub fn external_window_rects_above_overlay(
     }
 }
 
+/// v1007: the misplaced-ordinary-window fallback can be disabled with
+/// CHIDESCALER_OVERLAY_BOUNDARY_FALLBACK=off (restores v1006 behaviour).
+fn fallback_enabled_v1007() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !matches!(
+            std::env::var("CHIDESCALER_OVERLAY_BOUNDARY_FALLBACK")
+                .ok()
+                .as_deref(),
+            Some("off") | Some("0")
+        );
+        log::info!("overlay-zorder-boundary-fallback-policy: enabled={enabled}");
+        enabled
+    })
+}
+
 /// Repair the global z-order boundary of Neo's magnified overlay.
 ///
 /// `WS_EX_TOPMOST` is a style bit, not a sufficient proof that the HWND is
@@ -3741,6 +3867,14 @@ pub fn repair_overlay_zorder_boundary(overlay_hwnd: isize, source_hwnd: isize) -
         let mut lowest_topmost_anchor = 0isize;
         let mut illegal_ordinary = 0isize;
         let mut illegal_pid = 0u32;
+        // v1007: lowest meaningful TOPMOST window that is still ABOVE the
+        // first illegal ordinary window, and whether any TOPMOST window was
+        // found BELOW it. The latter means the foreign window is sitting
+        // inside the TOPMOST block without WS_EX_TOPMOST (observed with the
+        // Claude desktop window, between Neo's helpers and Shell_TrayWnd).
+        // Anchoring below `lowest_topmost_anchor` can never clear that case.
+        let mut anchor_above_illegal = 0isize;
+        let mut topmost_below_illegal = 0isize;
         let mut found_overlay = false;
         let mut hwnd = GetTopWindow(None).unwrap_or_default();
         let mut guard = 0usize;
@@ -3766,6 +3900,9 @@ pub fn repair_overlay_zorder_boundary(overlay_hwnd: isize, source_hwnd: isize) -
                             // remain immediately below the magnified overlay.
                             if raw != source_hwnd {
                                 lowest_topmost_anchor = raw;
+                                if illegal_ordinary != 0 && topmost_below_illegal == 0 {
+                                    topmost_below_illegal = raw;
+                                }
                             }
                         } else if illegal_ordinary == 0 {
                             let pid = window_pid(raw);
@@ -3782,6 +3919,7 @@ pub fn repair_overlay_zorder_boundary(overlay_hwnd: isize, source_hwnd: isize) -
                             {
                                 illegal_ordinary = raw;
                                 illegal_pid = pid;
+                                anchor_above_illegal = lowest_topmost_anchor;
                             }
                         }
                     }
@@ -3834,7 +3972,44 @@ pub fn repair_overlay_zorder_boundary(overlay_hwnd: isize, source_hwnd: isize) -
             true
         };
 
-        let boundary_ok = window_is_above(overlay_hwnd, illegal_ordinary);
+        let mut boundary_ok = window_is_above(overlay_hwnd, illegal_ordinary);
+
+        // v1007 fallback, reached ONLY when the established repair above did
+        // not clear the boundary (previously this always ended in
+        // source-occlusion-safety-stop until Neo was restarted). Insert the
+        // overlay directly below the lowest TOPMOST window that is still
+        // above the misplaced foreign window, i.e. above that window. With no
+        // such anchor, lift to the front of the TOPMOST band, which is where a
+        // freshly created overlay lands after a restart. The caller
+        // (repair_session_overlay_order) re-asserts GUI/panel/cursor above the
+        // overlay and the source directly below it, exactly as for the normal
+        // repair. Successful normal repairs never reach this code.
+        if !boundary_ok && fallback_enabled_v1007() {
+            let insert_after = if anchor_above_illegal != 0
+                && anchor_above_illegal != overlay_hwnd
+                && is_window_valid(anchor_above_illegal)
+            {
+                HWND(anchor_above_illegal as *mut _)
+            } else {
+                HWND_TOP
+            };
+            let fallback_ok = SetWindowPos(
+                HWND(overlay_hwnd as *mut _),
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                flags,
+            )
+            .is_ok();
+            boundary_ok = window_is_above(overlay_hwnd, illegal_ordinary);
+            log::warn!(
+                "overlay-zorder-boundary-repair-fallback: overlay={overlay_hwnd:#x} illegal={illegal_ordinary:#x} illegal_pid={illegal_pid} illegal_topmost_style={} anchor_above_illegal={anchor_above_illegal:#x} topmost_below_illegal={topmost_below_illegal:#x} lowest_anchor={lowest_topmost_anchor:#x} call_ok={fallback_ok} boundary_ok={boundary_ok}",
+                is_topmost(illegal_ordinary)
+            );
+        }
+
         if boundary_ok {
             log::info!(
                 "overlay-zorder-boundary-repair: overlay={overlay_hwnd:#x} illegal={illegal_ordinary:#x} illegal_pid={illegal_pid} anchor={lowest_topmost_anchor:#x} action=topmost-recommit+preserve-anchor first_ok={first_ok} anchor_ok={anchor_ok}"
@@ -4204,6 +4379,65 @@ pub fn window_is_above(a: isize, b: isize) -> bool {
     false
 }
 
+/// v1008: first foreign window that sits between the overlay and the
+/// selected source in the real USER32 z-list and can take the source's clicks
+/// (visible, not cloaked/iconic/click-through, overlapping the source rect).
+/// Only ordinary (non-TOPMOST) windows count: a TOPMOST window between them is
+/// a legitimate order and stays untouched.
+/// Windows owned by the source (its menus/popups) and Neo's own windows are
+/// ignored. Returns None when nothing obstructs, or when the source is not
+/// below the overlay at all (that case is handled by the existing repair).
+pub fn window_obstructing_source_below_overlay(
+    overlay_hwnd: isize,
+    source_hwnd: isize,
+) -> Option<isize> {
+    if overlay_hwnd == 0 || source_hwnd == 0 || overlay_hwnd == source_hwnd {
+        return None;
+    }
+    let (sx, sy, sw, sh) = window_rect(source_hwnd)?;
+    if sw <= 1 || sh <= 1 {
+        return None;
+    }
+    unsafe {
+        let own_pid = GetCurrentProcessId();
+        let mut first: Option<isize> = None;
+        let mut h = GetWindow(HWND(overlay_hwnd as *mut _), GW_HWNDNEXT).unwrap_or_default();
+        let mut guard = 0usize;
+        while !h.0.is_null() && guard < 4096 {
+            let raw = h.0 as isize;
+            if raw == source_hwnd {
+                return first;
+            }
+            if first.is_none() {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+                let ex_style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                let owned_by_source = GetAncestor(h, GA_ROOTOWNER).0 as isize == source_hwnd;
+                if pid != own_pid
+                    && !owned_by_source
+                    && ex_style & WS_EX_TRANSPARENT.0 == 0
+                    && ex_style & WS_EX_TOPMOST.0 == 0
+                    && IsWindowVisible(h).as_bool()
+                    && !IsIconic(h).as_bool()
+                    && !is_cloaked(raw)
+                {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(h, &mut rect).is_ok() {
+                        let overlap_w = rect.right.min(sx + sw) - rect.left.max(sx);
+                        let overlap_h = rect.bottom.min(sy + sh) - rect.top.max(sy);
+                        if overlap_w > 0 && overlap_h > 0 {
+                            first = Some(raw);
+                        }
+                    }
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+            guard += 1;
+        }
+    }
+    None
+}
+
 /// Raise a top-level helper window without activating it.
 pub fn raise_topmost(hwnd: isize) {
     if hwnd == 0 || !is_window_valid(hwnd) || !is_own_window(hwnd) {
@@ -4382,15 +4616,23 @@ pub fn panel_screen_visibility_probe(panel_hwnd: isize) -> Option<(usize, usize,
             return None;
         }
         let mem = raw_create_compatible_dc(screen_dc.0);
-        let bitmap = raw_create_compatible_bitmap(screen_dc.0, snapshot.width.max(1), snapshot.height.max(1));
+        let bitmap = raw_create_compatible_bitmap(
+            screen_dc.0,
+            snapshot.width.max(1),
+            snapshot.height.max(1),
+        );
         let old = if !mem.is_null() && !bitmap.is_null() {
             raw_select_object(mem, bitmap)
         } else {
             core::ptr::null_mut()
         };
         if old.is_null() {
-            if !bitmap.is_null() { raw_delete_object(bitmap); }
-            if !mem.is_null() { raw_delete_dc(mem); }
+            if !bitmap.is_null() {
+                raw_delete_object(bitmap);
+            }
+            if !mem.is_null() {
+                raw_delete_dc(mem);
+            }
             let _ = ReleaseDC(None, screen_dc);
             return None;
         }
@@ -5741,14 +5983,20 @@ mod tests {
 /// setting supplied an unaware process default. Call before creating HWNDs.
 pub fn initialize_physical_dpi_thread() {
     use windows::Win32::UI::HiDpi::{
-        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
     unsafe {
         let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if previous.0.is_null() {
-            log::warn!("physical-dpi-thread: unable to select PerMonitorV2: {}", windows::core::Error::from_thread());
+            log::warn!(
+                "physical-dpi-thread: unable to select PerMonitorV2: {}",
+                windows::core::Error::from_thread()
+            );
         } else {
-            log::info!("physical-dpi-thread: thread={:?} context=PerMonitorV2 coordinates=physical", std::thread::current().name());
+            log::info!(
+                "physical-dpi-thread: thread={:?} context=PerMonitorV2 coordinates=physical",
+                std::thread::current().name()
+            );
         }
     }
 }

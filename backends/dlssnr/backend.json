@@ -9,7 +9,7 @@
                            "neo_dlssnr_backend.dll"
                        ],
     "file_sha256":  {
-                        "neo_dlssnr_backend.dll":  "C651BA74F91DEFDD4F5E83F8395EFB9D37E4CD3E53E941CA27185993D61EA6FE"
+                        "neo_dlssnr_backend.dll":  "B768E97DB75DA4A8F14A94ACF0E0ABB8603CE26B07C38494CBA4908BE5EFB32B"
                     },
     "runtime_candidates":  [
                                "runtime/nvngx_dlssnr.dll",

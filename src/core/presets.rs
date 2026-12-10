@@ -710,15 +710,16 @@ mod tests {
         let root = temp_filter_dir();
         std::fs::create_dir_all(&root).unwrap();
         let loaded = PresetStore::load(&root);
-        assert_eq!(loaded.data.active, "Anime4K Restore S");
-        assert_eq!(loaded.active().unwrap().name, "Anime4K Restore S");
+        // v1014: the distribution set starts on "OFF".
+        assert_eq!(loaded.data.active, "OFF");
+        assert_eq!(loaded.active().unwrap().name, "OFF");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn bundled_presets_include_registered_models_and_shaders() {
         let presets = default_presets();
-        assert_eq!(presets.len(), 36);
+        assert_eq!(presets.len(), 44);
         assert!(presets.iter().any(|preset| {
             preset.name == "AniSD+ [SD Anime]"
                 && preset
@@ -761,7 +762,7 @@ mod tests {
                     .any(|stage| stage.path == "models/umzi/2x_umzi_mahou_rtmosr_fp16_op17.onnx")
         }));
         assert!(presets.iter().any(|preset| {
-            preset.name == "LosOdy360  [X360/PS3]"
+            preset.name == "LosOdy360  [720p]  @X360/PS3"
                 && preset.chain.iter().any(|stage| {
                     stage.path == "models/LosOdy_X360/LosOdy_X360_UltraCompact_V_1-fp16.onnx"
                 })
@@ -1225,11 +1226,12 @@ mod tests {
             .into_iter()
             .map(|preset| preset.name)
             .collect();
-        assert_eq!(names.len(), 34);
-        assert_eq!(names.first().map(String::as_str), Some("Anime4K Restore S"));
-        assert_eq!(names.get(1).map(String::as_str), Some("Anime4K Restore L"));
-        assert!(names.iter().any(|name| name == "RIFE Lite S  FG"));
-        assert!(names.iter().any(|name| name == "RIFE Lite   FG"));
+        // v1014: maintainer's latest 44-entry distribution set.
+        assert_eq!(names.len(), 44);
+        assert_eq!(names.first().map(String::as_str), Some("OFF"));
+        assert_eq!(names.get(1).map(String::as_str), Some("Anime4K Restore S"));
+        assert!(names.iter().any(|name| name == "NeoRIFE S  FG"));
+        assert!(names.iter().any(|name| name == "NeoRIFE  FG"));
         assert!(!names.iter().any(|name| name == "Anime4K Restore"));
         assert!(!names.iter().any(|name| name.contains("NeoFlow")));
     }

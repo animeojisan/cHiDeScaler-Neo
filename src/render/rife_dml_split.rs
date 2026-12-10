@@ -341,9 +341,22 @@ pub(super) fn input_is_half(bytes: &[u8]) -> Result<bool> {
         if name(&info, 1)? != "input" {
             continue;
         }
-        let kind = fields(info.iter().find(|f| f.id == 2).ok_or_else(|| anyhow!("ONNX input type missing"))?.data)?;
-        let tensor = fields(kind.iter().find(|f| f.id == 1).ok_or_else(|| anyhow!("ONNX input is not a tensor"))?.data)?;
-        let elem = tensor.iter().find(|f| f.id == 1).ok_or_else(|| anyhow!("ONNX input element type missing"))?;
+        let kind = fields(
+            info.iter()
+                .find(|f| f.id == 2)
+                .ok_or_else(|| anyhow!("ONNX input type missing"))?
+                .data,
+        )?;
+        let tensor = fields(
+            kind.iter()
+                .find(|f| f.id == 1)
+                .ok_or_else(|| anyhow!("ONNX input is not a tensor"))?
+                .data,
+        )?;
+        let elem = tensor
+            .iter()
+            .find(|f| f.id == 1)
+            .ok_or_else(|| anyhow!("ONNX input element type missing"))?;
         let mut offset = 0;
         onnx_wire_varint(elem.raw, &mut offset)?;
         let value = onnx_wire_varint(elem.raw, &mut offset)?;
@@ -362,18 +375,30 @@ pub(super) fn half_bridge(bytes: &[u8], wrap_output: bool) -> Result<Vec<u8>> {
     const INPUT: &str = "__neo_bridge_float_input";
     const OUTPUT: &str = "__neo_bridge_float_output";
     let model = fields(bytes)?;
-    let graph = model.iter().find(|f| f.id == 7).ok_or_else(|| anyhow!("missing ONNX graph"))?;
+    let graph = model
+        .iter()
+        .find(|f| f.id == 7)
+        .ok_or_else(|| anyhow!("missing ONNX graph"))?;
     let graph_fields = fields(graph.data)?;
-    let mut rewritten = Graph { bytes: Vec::new(), next: 0 };
+    let mut rewritten = Graph {
+        bytes: Vec::new(),
+        next: 0,
+    };
     rewritten.emit(INPUT, "Cast", &["input"], Some(("to", &[FLOAT], false)));
     for field in graph_fields {
         if field.id == 1 {
             let mut node = Vec::new();
             for part in fields(field.data)? {
-                ensure!(part.id != 1 && part.id != 2 || (part.data != INPUT.as_bytes() && part.data != OUTPUT.as_bytes()), "bridge name collision");
+                ensure!(
+                    part.id != 1 && part.id != 2
+                        || (part.data != INPUT.as_bytes() && part.data != OUTPUT.as_bytes()),
+                    "bridge name collision"
+                );
                 match (part.id, part.data) {
                     (1, b"input") => message(&mut node, 1, INPUT.as_bytes()),
-                    (1 | 2, b"output") if wrap_output => message(&mut node, part.id, OUTPUT.as_bytes()),
+                    (1 | 2, b"output") if wrap_output => {
+                        message(&mut node, part.id, OUTPUT.as_bytes())
+                    }
                     _ => node.extend_from_slice(part.raw),
                 }
             }
@@ -381,7 +406,9 @@ pub(super) fn half_bridge(bytes: &[u8], wrap_output: bool) -> Result<Vec<u8>> {
         } else if matches!(field.id, 11 | 12 | 13) {
             let info = fields(field.data)?;
             let port = name(&info, 1)?;
-            if (field.id == 11 && port == "input") || (wrap_output && field.id == 12 && port == "output") {
+            if (field.id == 11 && port == "input")
+                || (wrap_output && field.id == 12 && port == "output")
+            {
                 let mut new_info = Vec::new();
                 for item in info {
                     if item.id == 2 {
@@ -390,14 +417,21 @@ pub(super) fn half_bridge(bytes: &[u8], wrap_output: bool) -> Result<Vec<u8>> {
                             if t.id == 1 {
                                 let mut tensor = Vec::new();
                                 for entry in fields(t.data)? {
-                                    if entry.id == 1 { integer(&mut tensor, 1, HALF); }
-                                    else { tensor.extend_from_slice(entry.raw); }
+                                    if entry.id == 1 {
+                                        integer(&mut tensor, 1, HALF);
+                                    } else {
+                                        tensor.extend_from_slice(entry.raw);
+                                    }
                                 }
                                 message(&mut ty, 1, &tensor);
-                            } else { ty.extend_from_slice(t.raw); }
+                            } else {
+                                ty.extend_from_slice(t.raw);
+                            }
                         }
                         message(&mut new_info, 2, &ty);
-                    } else { new_info.extend_from_slice(item.raw); }
+                    } else {
+                        new_info.extend_from_slice(item.raw);
+                    }
                 }
                 message(&mut rewritten.bytes, field.id, &new_info);
             } else if !(field.id == 13 && (port == "input" || (wrap_output && port == "output"))) {
@@ -407,11 +441,16 @@ pub(super) fn half_bridge(bytes: &[u8], wrap_output: bool) -> Result<Vec<u8>> {
             rewritten.bytes.extend_from_slice(field.raw);
         }
     }
-    if wrap_output { rewritten.emit("output", "Cast", &[OUTPUT], Some(("to", &[HALF], false))); }
+    if wrap_output {
+        rewritten.emit("output", "Cast", &[OUTPUT], Some(("to", &[HALF], false)));
+    }
     let mut result = Vec::new();
     for field in model {
-        if field.id == 7 { message(&mut result, 7, &rewritten.bytes); }
-        else { result.extend_from_slice(field.raw); }
+        if field.id == 7 {
+            message(&mut result, 7, &rewritten.bytes);
+        } else {
+            result.extend_from_slice(field.raw);
+        }
     }
     Ok(result)
 }
@@ -621,7 +660,11 @@ fn native_head_check(bytes: &[u8], fp16: bool) -> Result<bool> {
     let dtype = if fp16 { HALF } else { FLOAT };
     let model = fields(bytes)?;
     let graph = fields(
-        model.iter().find(|field| field.id == 7).ok_or_else(|| anyhow!("ONNX graph missing"))?.data,
+        model
+            .iter()
+            .find(|field| field.id == 7)
+            .ok_or_else(|| anyhow!("ONNX graph missing"))?
+            .data,
     )?;
     let (mut nodes, mut producers, mut initializers) = (Vec::new(), HashMap::new(), HashMap::new());
     for field in &graph {
@@ -647,10 +690,26 @@ fn native_head_check(bytes: &[u8], fp16: bool) -> Result<bool> {
     let mut boundaries = cut.flows.to_vec();
     boundaries.push(cut.mask);
     boundaries.push("input");
-    let (head_nodes, _) = dependencies(&nodes, &producers, &initializers, &["output"], &boundaries)?;
+    let (head_nodes, _) =
+        dependencies(&nodes, &producers, &initializers, &["output"], &boundaries)?;
     const ALLOWED: &[&str] = &[
-        "Add", "Cast", "Concat", "Constant", "Div", "Expand", "Gather", "GridSample", "Mul",
-        "Range", "Reshape", "Shape", "Slice", "Split", "Sub", "Transpose", "Unsqueeze",
+        "Add",
+        "Cast",
+        "Concat",
+        "Constant",
+        "Div",
+        "Expand",
+        "Gather",
+        "GridSample",
+        "Mul",
+        "Range",
+        "Reshape",
+        "Shape",
+        "Slice",
+        "Split",
+        "Sub",
+        "Transpose",
+        "Unsqueeze",
     ];
     let mut samples = 0;
     for (node, used) in nodes.iter().zip(&head_nodes) {
@@ -679,7 +738,8 @@ fn native_head_check(bytes: &[u8], fp16: bool) -> Result<bool> {
                     _ => {}
                 }
             }
-            if align != Some(1) || mode != Some(&b"bilinear"[..]) || padding != Some(&b"border"[..]) {
+            if align != Some(1) || mode != Some(&b"bilinear"[..]) || padding != Some(&b"border"[..])
+            {
                 return Ok(false);
             }
         }
@@ -687,8 +747,9 @@ fn native_head_check(bytes: &[u8], fp16: bool) -> Result<bool> {
     // The graph output must be the two-term mask blend.
     let blend = producers.get("output").map(|&index| &nodes[index]);
     Ok(samples == 1
-        && blend.is_some_and(|node| node.op == "Add"
-            && node.inputs == ["diagparallel/blend0", "diagparallel/blend1"]))
+        && blend.is_some_and(|node| {
+            node.op == "Add" && node.inputs == ["diagparallel/blend0", "diagparallel/blend1"]
+        }))
 }
 
 // ---------------------------------------------------------------------------
@@ -723,8 +784,12 @@ fn wire_fields(bytes: &[u8]) -> Result<Vec<(u64, Wire<'_>)>> {
                     5 => 4,
                     _ => usize::try_from(onnx_wire_varint(bytes, &mut offset)?)?,
                 };
-                let end = offset.checked_add(length).ok_or_else(|| anyhow!("ONNX length overflow"))?;
-                let data = bytes.get(offset..end).ok_or_else(|| anyhow!("truncated ONNX field"))?;
+                let end = offset
+                    .checked_add(length)
+                    .ok_or_else(|| anyhow!("ONNX length overflow"))?;
+                let data = bytes
+                    .get(offset..end)
+                    .ok_or_else(|| anyhow!("truncated ONNX field"))?;
                 offset = end;
                 Wire::Bytes(data)
             }
@@ -764,10 +829,16 @@ struct Attr<'a> {
 fn node_attrs<'a>(node: &[(u64, Wire<'a>)]) -> Result<HashMap<&'a str, Attr<'a>>> {
     let mut attrs = HashMap::new();
     for (field, value) in node {
-        let (5, Wire::Bytes(raw)) = (*field, *value) else { continue };
+        let (5, Wire::Bytes(raw)) = (*field, *value) else {
+            continue;
+        };
         let items = wire_fields(raw)?;
         let mut name = None;
-        let mut attr = Attr { i: None, s: None, ints: repeated_ints(&items, 8)? };
+        let mut attr = Attr {
+            i: None,
+            s: None,
+            ints: repeated_ints(&items, 8)?,
+        };
         for (id, value) in &items {
             match (*id, *value) {
                 (1, Wire::Bytes(n)) => name = Some(std::str::from_utf8(n)?),
@@ -802,14 +873,26 @@ struct Weight<'a> {
 
 fn parse_weight<'a>(tensor: &'a [u8]) -> Result<(String, Option<Weight<'a>>)> {
     let items = wire_fields(tensor)?;
-    let name = strings(&items, 8)?.first().copied().unwrap_or_default().to_string();
-    let dtype = items.iter().find_map(|(id, v)| match (*id, *v) { (2, Wire::Int(t)) => Some(t), _ => None });
-    let raw = items.iter().find_map(|(id, v)| match (*id, *v) { (9, Wire::Bytes(r)) => Some(r), _ => None });
+    let name = strings(&items, 8)?
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_string();
+    let dtype = items.iter().find_map(|(id, v)| match (*id, *v) {
+        (2, Wire::Int(t)) => Some(t),
+        _ => None,
+    });
+    let raw = items.iter().find_map(|(id, v)| match (*id, *v) {
+        (9, Wire::Bytes(r)) => Some(r),
+        _ => None,
+    });
     let external = items.iter().any(|(id, _)| *id == 13 || *id == 14);
     let weight = match (dtype, raw) {
-        (Some(dtype @ (FLOAT | HALF)), Some(raw)) if !external => {
-            Some(Weight { dims: repeated_ints(&items, 1)?, dtype, raw })
-        }
+        (Some(dtype @ (FLOAT | HALF)), Some(raw)) if !external => Some(Weight {
+            dims: repeated_ints(&items, 1)?,
+            dtype,
+            raw,
+        }),
         _ => None,
     };
     Ok((name, weight))
@@ -818,21 +901,49 @@ fn parse_weight<'a>(tensor: &'a [u8]) -> Result<(String, Option<Weight<'a>>)> {
 /// Channel dimension of the graph input named "input", when it is fixed.
 pub(super) fn input_channels(bytes: &[u8]) -> Result<Option<i64>> {
     let model = fields(bytes)?;
-    let graph = model.iter().find(|f| f.id == 7).ok_or_else(|| anyhow!("ONNX graph missing"))?;
+    let graph = model
+        .iter()
+        .find(|f| f.id == 7)
+        .ok_or_else(|| anyhow!("ONNX graph missing"))?;
     for field in fields(graph.data)?.iter().filter(|f| f.id == 11) {
         let info = wire_fields(field.data)?;
         if strings(&info, 1)?.first().copied() != Some("input") {
             continue;
         }
-        let ty = info.iter().find_map(|(id, v)| match (*id, *v) { (2, Wire::Bytes(b)) => Some(b), _ => None });
+        let ty = info.iter().find_map(|(id, v)| match (*id, *v) {
+            (2, Wire::Bytes(b)) => Some(b),
+            _ => None,
+        });
         let Some(ty) = ty else { return Ok(None) };
-        let tensor = wire_fields(ty)?.into_iter().find_map(|(id, v)| match (id, v) { (1, Wire::Bytes(b)) => Some(b), _ => None });
-        let Some(tensor) = tensor else { return Ok(None) };
-        let shape = wire_fields(tensor)?.into_iter().find_map(|(id, v)| match (id, v) { (2, Wire::Bytes(b)) => Some(b), _ => None });
+        let tensor = wire_fields(ty)?
+            .into_iter()
+            .find_map(|(id, v)| match (id, v) {
+                (1, Wire::Bytes(b)) => Some(b),
+                _ => None,
+            });
+        let Some(tensor) = tensor else {
+            return Ok(None);
+        };
+        let shape = wire_fields(tensor)?
+            .into_iter()
+            .find_map(|(id, v)| match (id, v) {
+                (2, Wire::Bytes(b)) => Some(b),
+                _ => None,
+            });
         let Some(shape) = shape else { return Ok(None) };
-        let dims: Vec<_> = wire_fields(shape)?.into_iter().filter(|(id, _)| *id == 1).collect();
-        let Some((_, Wire::Bytes(dim))) = dims.get(1) else { return Ok(None) };
-        return Ok(wire_fields(dim)?.into_iter().find_map(|(id, v)| match (id, v) { (1, Wire::Int(n)) => Some(n as i64), _ => None }));
+        let dims: Vec<_> = wire_fields(shape)?
+            .into_iter()
+            .filter(|(id, _)| *id == 1)
+            .collect();
+        let Some((_, Wire::Bytes(dim))) = dims.get(1) else {
+            return Ok(None);
+        };
+        return Ok(wire_fields(dim)?
+            .into_iter()
+            .find_map(|(id, v)| match (id, v) {
+                (1, Wire::Int(n)) => Some(n as i64),
+                _ => None,
+            }));
     }
     Ok(None)
 }
@@ -842,7 +953,10 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
     // Output phase a (0/1) and 3x3 tap d -> ConvTranspose kernel index.
     const KMAP: [[Option<usize>; 3]; 2] = [[Some(3), Some(1), None], [None, Some(2), Some(0)]];
     let model = fields(bytes)?;
-    let graph = model.iter().find(|f| f.id == 7).ok_or_else(|| anyhow!("ONNX graph missing"))?;
+    let graph = model
+        .iter()
+        .find(|f| f.id == 7)
+        .ok_or_else(|| anyhow!("ONNX graph missing"))?;
     let graph_fields = fields(graph.data)?;
     let mut weights = HashMap::new();
     let mut parsed = Vec::new();
@@ -871,7 +985,11 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
         }
     }
     let op_of = |items: &[(u64, Wire<'_>)]| -> Result<String> {
-        Ok(strings(items, 4)?.first().copied().unwrap_or_default().to_string())
+        Ok(strings(items, 4)?
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .to_string())
     };
     // node index -> replacement node bytes (empty = drop), new initializers.
     let mut replace: HashMap<usize, Vec<u8>> = HashMap::new();
@@ -883,13 +1001,18 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
         }
         let attrs = node_attrs(items)?;
         let ints = |k: &str| attrs.get(k).map(|a| a.ints.clone());
-        let auto_pad_ok = attrs.get("auto_pad").and_then(|a| a.s).is_none_or(|s| s == b"NOTSET");
+        let auto_pad_ok = attrs
+            .get("auto_pad")
+            .and_then(|a| a.s)
+            .is_none_or(|s| s == b"NOTSET");
         if ints("kernel_shape").as_deref() != Some(&[4, 4][..])
             || ints("strides").as_deref() != Some(&[2, 2][..])
             || ints("pads").as_deref() != Some(&[1, 1, 1, 1][..])
             || attrs.get("group").and_then(|a| a.i).is_some_and(|g| g != 1)
             || ints("dilations").is_some_and(|d| d != [1, 1])
-            || attrs.get("output_padding").is_some_and(|a| a.ints.iter().any(|&v| v != 0))
+            || attrs
+                .get("output_padding")
+                .is_some_and(|a| a.ints.iter().any(|&v| v != 0))
             || attrs.contains_key("output_shape")
             || !auto_pad_ok
         {
@@ -897,8 +1020,13 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
         }
         let inputs = strings(items, 1)?;
         let outputs = strings(items, 2)?;
-        let (Some(&x), Some(&wname), Some(&out)) = (inputs.first(), inputs.get(1), outputs.first()) else { continue };
-        let Some(weight) = weights.get(wname) else { continue };
+        let (Some(&x), Some(&wname), Some(&out)) = (inputs.first(), inputs.get(1), outputs.first())
+        else {
+            continue;
+        };
+        let Some(weight) = weights.get(wname) else {
+            continue;
+        };
         if weight.dims.len() != 4 || weight.dims[2] != 4 || weight.dims[3] != 4 {
             continue;
         }
@@ -917,7 +1045,11 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
         // Merge with a sole following DepthToSpace(2, CRD).
         let follower = consumers.get(out).filter(|c| c.len() == 1).map(|c| c[0]);
         let merge = match follower {
-            Some(f) if !graph_outputs.contains(out) && cout % 4 == 0 && op_of(&parsed[f])? == "DepthToSpace" => {
+            Some(f)
+                if !graph_outputs.contains(out)
+                    && cout % 4 == 0
+                    && op_of(&parsed[f])? == "DepthToSpace" =>
+            {
                 let a = node_attrs(&parsed[f])?;
                 a.get("blocksize").and_then(|v| v.i) == Some(2)
                     && a.get("mode").and_then(|v| v.s) == Some(b"CRD")
@@ -928,7 +1060,8 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
         let qcount = cout * 4;
         let mut kernel = vec![0u8; qcount * cin * 9 * elem];
         let mut bias_out = bias.map(|_| vec![0u8; qcount * elem]);
-        let w_at = |c: usize, o: usize, ky: usize, kx: usize| ((c * cout + o) * 16 + ky * 4 + kx) * elem;
+        let w_at =
+            |c: usize, o: usize, ky: usize, kx: usize| ((c * cout + o) * 16 + ky * 4 + kx) * elem;
         let mut place = |q: usize, o: usize, a: usize, b: usize| {
             for c in 0..cin {
                 for dy in 0..3 {
@@ -942,7 +1075,8 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
                 }
             }
             if let (Some(out_bias), Some(bw)) = (bias_out.as_mut(), bias) {
-                out_bias[q * elem..(q + 1) * elem].copy_from_slice(&bw.raw[o * elem..(o + 1) * elem]);
+                out_bias[q * elem..(q + 1) * elem]
+                    .copy_from_slice(&bw.raw[o * elem..(o + 1) * elem]);
             }
         };
         let (block, final_out) = if merge {
@@ -961,7 +1095,14 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
                 }
             }
             let f = follower.unwrap();
-            (4u64, strings(&parsed[f], 2)?.first().copied().ok_or_else(|| anyhow!("DepthToSpace output missing"))?.to_string())
+            (
+                4u64,
+                strings(&parsed[f], 2)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| anyhow!("DepthToSpace output missing"))?
+                    .to_string(),
+            )
         } else {
             for o in 0..cout {
                 for a in 0..2 {
@@ -1074,11 +1215,22 @@ pub(super) fn dml_convtranspose_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)
 pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
     fn scalar_values(tensor: &[u8]) -> Result<Option<Vec<f32>>> {
         let items = wire_fields(tensor)?;
-        let dtype = items.iter().find_map(|(id, v)| match (*id, *v) { (2, Wire::Int(t)) => Some(t), _ => None });
+        let dtype = items.iter().find_map(|(id, v)| match (*id, *v) {
+            (2, Wire::Int(t)) => Some(t),
+            _ => None,
+        });
         if let Some((_, Wire::Bytes(raw))) = items.iter().find(|(id, _)| *id == 9) {
             return Ok(match dtype {
-                Some(FLOAT) => Some(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
-                Some(HALF) => Some(raw.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
+                Some(FLOAT) => Some(
+                    raw.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                ),
+                Some(HALF) => Some(
+                    raw.chunks_exact(2)
+                        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                        .collect(),
+                ),
                 _ => None,
             });
         }
@@ -1086,7 +1238,11 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
             let mut values = Vec::new();
             for (id, v) in &items {
                 match (*id, *v) {
-                    (4, Wire::Bytes(packed)) => values.extend(packed.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))),
+                    (4, Wire::Bytes(packed)) => values.extend(
+                        packed
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    ),
                     (4, Wire::Int(_)) => return Ok(None),
                     _ => {}
                 }
@@ -1096,7 +1252,10 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
         Ok(None)
     }
     let model = fields(bytes)?;
-    let graph = model.iter().find(|f| f.id == 7).ok_or_else(|| anyhow!("ONNX graph missing"))?;
+    let graph = model
+        .iter()
+        .find(|f| f.id == 7)
+        .ok_or_else(|| anyhow!("ONNX graph missing"))?;
     let graph_fields = fields(graph.data)?;
     let mut consts: HashMap<String, Vec<f32>> = HashMap::new();
     let mut graph_outputs = HashSet::new();
@@ -1104,7 +1263,11 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
         match field.id {
             5 => {
                 let items = wire_fields(field.data)?;
-                let name = strings(&items, 8)?.first().copied().unwrap_or_default().to_string();
+                let name = strings(&items, 8)?
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string();
                 if let Some(values) = scalar_values(field.data)? {
                     consts.insert(name, values);
                 }
@@ -1116,13 +1279,19 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
                 let items = wire_fields(field.data)?;
                 if strings(&items, 4)?.first().copied() == Some("Constant") {
                     for (id, v) in &items {
-                        let (5, Wire::Bytes(attr)) = (*id, *v) else { continue };
+                        let (5, Wire::Bytes(attr)) = (*id, *v) else {
+                            continue;
+                        };
                         let attr_items = wire_fields(attr)?;
                         if strings(&attr_items, 1)?.first().copied() != Some("value") {
                             continue;
                         }
-                        if let Some((_, Wire::Bytes(t))) = attr_items.iter().find(|(id, _)| *id == 5) {
-                            if let (Some(out), Some(values)) = (strings(&items, 2)?.first(), scalar_values(t)?) {
+                        if let Some((_, Wire::Bytes(t))) =
+                            attr_items.iter().find(|(id, _)| *id == 5)
+                        {
+                            if let (Some(out), Some(values)) =
+                                (strings(&items, 2)?.first(), scalar_values(t)?)
+                            {
                                 consts.insert(out.to_string(), values);
                             }
                         }
@@ -1133,7 +1302,9 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
         }
     }
     let ones = |name: &str, scalar: bool| {
-        consts.get(name).is_some_and(|v| !v.is_empty() && (!scalar || v.len() == 1) && v.iter().all(|&x| x == 1.0))
+        consts.get(name).is_some_and(|v| {
+            !v.is_empty() && (!scalar || v.len() == 1) && v.iter().all(|&x| x == 1.0)
+        })
     };
     let mut alias: HashMap<String, String> = HashMap::new();
     let mut rewritten = Graph::default();
@@ -1146,14 +1317,26 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
         let items = wire_fields(field.data)?;
         let op = strings(&items, 4)?.first().copied().unwrap_or_default();
         let domain_default = strings(&items, 7)?.iter().all(|d| d.is_empty());
-        let inputs: Vec<String> = strings(&items, 1)?.iter().map(|i| alias.get(*i).cloned().unwrap_or_else(|| i.to_string())).collect();
+        let inputs: Vec<String> = strings(&items, 1)?
+            .iter()
+            .map(|i| alias.get(*i).cloned().unwrap_or_else(|| i.to_string()))
+            .collect();
         let outputs = strings(&items, 2)?;
-        let passthrough = if !domain_default || outputs.len() != 1 || graph_outputs.contains(outputs[0]) {
+        let passthrough = if !domain_default
+            || outputs.len() != 1
+            || graph_outputs.contains(outputs[0])
+        {
             None
         } else {
             match op {
-                "Resize" if inputs.len() == 3 && !inputs[0].is_empty() && ones(&inputs[2], false) => Some(inputs[0].clone()),
-                "Mul" | "Div" if inputs.len() == 2 && ones(&inputs[1], true) => Some(inputs[0].clone()),
+                "Resize"
+                    if inputs.len() == 3 && !inputs[0].is_empty() && ones(&inputs[2], false) =>
+                {
+                    Some(inputs[0].clone())
+                }
+                "Mul" | "Div" if inputs.len() == 2 && ones(&inputs[1], true) => {
+                    Some(inputs[0].clone())
+                }
                 "Mul" if inputs.len() == 2 && ones(&inputs[0], true) => Some(inputs[1].clone()),
                 _ => None,
             }
@@ -1198,11 +1381,23 @@ pub(super) fn dml_identity_rewrite(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
 /// the model sees identical values. Inputs: neo_wgl_a/neo_wgl_b [1,3,h,w]
 /// FP16, neo_wgl_t [1,1,1,1] FP16; output declared [1,3,ph,pw] FP16.
 pub(super) fn wgl_fused_input(bytes: &[u8], h: i64, w: i64, ph: i64, pw: i64) -> Result<Vec<u8>> {
-    ensure!(h > 0 && w > 0 && ph >= h && pw >= w, "invalid WGL fused geometry");
-    ensure!(input_is_half(bytes)?, "WGL fused input requires FP16 graph input");
-    ensure!(input_channels(bytes)? == Some(7), "WGL fused input requires seven-channel RIFE");
+    ensure!(
+        h > 0 && w > 0 && ph >= h && pw >= w,
+        "invalid WGL fused geometry"
+    );
+    ensure!(
+        input_is_half(bytes)?,
+        "WGL fused input requires FP16 graph input"
+    );
+    ensure!(
+        input_channels(bytes)? == Some(7),
+        "WGL fused input requires seven-channel RIFE"
+    );
     let model = fields(bytes)?;
-    let graph = model.iter().find(|f| f.id == 7).ok_or_else(|| anyhow!("ONNX graph missing"))?;
+    let graph = model
+        .iter()
+        .find(|f| f.id == 7)
+        .ok_or_else(|| anyhow!("ONNX graph missing"))?;
     let original = fields(graph.data)?;
     let mut has_output = false;
     for field in original.iter().filter(|f| f.id == 12) {
@@ -1211,12 +1406,19 @@ pub(super) fn wgl_fused_input(bytes: &[u8], h: i64, w: i64, ph: i64, pw: i64) ->
         }
     }
     ensure!(has_output, "graph output 'output' missing");
-    let mut g = Graph { bytes: Vec::new(), next: 2_000_000 };
+    let mut g = Graph {
+        bytes: Vec::new(),
+        next: 2_000_000,
+    };
     let dims = |v: &[i64]| v.iter().map(|&d| d as u64).collect::<Vec<_>>();
     g.value(11, "neo_wgl_a", HALF, &dims(&[1, 3, h, w]));
     g.value(11, "neo_wgl_b", HALF, &dims(&[1, 3, h, w]));
     g.value(11, "neo_wgl_t", HALF, &dims(&[1, 1, 1, 1]));
-    let pair = g.node("Concat", &["neo_wgl_a", "neo_wgl_b"], Some(("axis", &[1], false)));
+    let pair = g.node(
+        "Concat",
+        &["neo_wgl_a", "neo_wgl_b"],
+        Some(("axis", &[1], false)),
+    );
     let padded = if ph > h || pw > w {
         let pads = g.ints(&[0, 0, 0, 0, 0, 0, ph - h, pw - w]);
         let out = g.temp();
@@ -1237,7 +1439,12 @@ pub(super) fn wgl_fused_input(bytes: &[u8], h: i64, w: i64, ph: i64, pw: i64) ->
     };
     let shape = g.ints(&[1, 1, ph, pw]);
     let time = g.node("Expand", &["neo_wgl_t", &shape], None);
-    g.emit("input", "Concat", &[&padded, &time], Some(("axis", &[1], false)));
+    g.emit(
+        "input",
+        "Concat",
+        &[&padded, &time],
+        Some(("axis", &[1], false)),
+    );
     for field in &original {
         match field.id {
             11 if name(&fields(field.data)?, 1)? == "input" => {}
@@ -1267,14 +1474,20 @@ pub(super) fn fused_host_pair(bytes: &[u8], h: i64, w: i64, count: usize) -> Res
     let (trunk, head) = split(bytes, h, w, false)?;
     let model = fields(&trunk)?;
     let graph_fields = |model: &[u8]| -> Result<Vec<u8>> {
-        Ok(fields(model)?.into_iter().find(|f| f.id == 7)
-            .ok_or_else(|| anyhow!("missing RIFE graph"))?.data.to_vec())
+        Ok(fields(model)?
+            .into_iter()
+            .find(|f| f.id == 7)
+            .ok_or_else(|| anyhow!("missing RIFE graph"))?
+            .data
+            .to_vec())
     };
     let trunk_graph = graph_fields(&trunk)?;
     let head_graph = graph_fields(&head)?;
     let mut combined = Graph::default();
     for f in fields(&trunk_graph)? {
-        if matches!(f.id, 1 | 5 | 11) { combined.bytes.extend_from_slice(f.raw); }
+        if matches!(f.id, 1 | 5 | 11) {
+            combined.bytes.extend_from_slice(f.raw);
+        }
     }
     // Use an independent namespace for the small phase-vector plumbing.
     combined.next = 1_000_000;
@@ -1285,28 +1498,49 @@ pub(super) fn fused_host_pair(bytes: &[u8], h: i64, w: i64, count: usize) -> Res
         let prefix = format!("neo_pair_head_{i}/");
         let phase = combined.slice("phases", 0, i as i64, i as i64 + 1);
         let plane = combined.node("Expand", &[&phase, &plane_shape], None);
-        combined.emit(&format!("{prefix}input"), "Concat", &[&rgb, &plane], Some(("axis", &[1], false)));
+        combined.emit(
+            &format!("{prefix}input"),
+            "Concat",
+            &[&rgb, &plane],
+            Some(("axis", &[1], false)),
+        );
         for f in fields(&head_graph)? {
-            if !matches!(f.id, 1 | 5 | 12) { continue; }
+            if !matches!(f.id, 1 | 5 | 12) {
+                continue;
+            }
             let mut renamed = Vec::new();
             for item in fields(f.data)? {
-                let named = match f.id { 1 => matches!(item.id, 1..=3), 5 => item.id == 8, _ => item.id == 1 };
-                if named && !item.data.is_empty() && !(f.id == 1 && item.id == 1 && item.data == b"state") {
+                let named = match f.id {
+                    1 => matches!(item.id, 1..=3),
+                    5 => item.id == 8,
+                    _ => item.id == 1,
+                };
+                if named
+                    && !item.data.is_empty()
+                    && !(f.id == 1 && item.id == 1 && item.data == b"state")
+                {
                     let local = std::str::from_utf8(item.data)?;
-                    message(&mut renamed,item.id,format!("{prefix}{local}").as_bytes());
-                } else { renamed.extend_from_slice(item.raw); }
+                    message(&mut renamed, item.id, format!("{prefix}{local}").as_bytes());
+                } else {
+                    renamed.extend_from_slice(item.raw);
+                }
             }
-            message(&mut combined.bytes,f.id,&renamed);
+            message(&mut combined.bytes, f.id, &renamed);
         }
     }
-    Ok(assemble(&model,&combined,b"neo_dml_fused_rife_pair"))
+    Ok(assemble(&model, &combined, b"neo_dml_fused_rife_pair"))
 }
 
 #[cfg(test)]
 mod native_head_tests {
     use super::*;
     fn model(name: &str) -> Option<Vec<u8>> {
-        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models/RIFE").join(name)).ok()
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("models/RIFE")
+                .join(name),
+        )
+        .ok()
     }
     #[test]
     fn v983_lite_heads_are_native_candidates_and_full_models_are_not() {

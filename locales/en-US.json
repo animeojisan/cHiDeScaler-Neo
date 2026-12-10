@@ -182,5 +182,20 @@
   "dlssnr.save": "Save",
   "dlssnr.live_help": "Changes are applied immediately. Correction values are capped at 1.00. Save stores only the tuning values in the selected DLSSNR preset; ordinary Neo presets do not store DLSSNR on/off state.",
   "dlssnr.auto_mask_help": "Enables DLSSNR’s automatic mask so the model can adjust NR application by image region. The exact mask criteria are undocumented, and the effect depends on the runtime and content.",
-  "dlssnr.ui_correction_help": "Requests the runtime’s NR correction for game text, HUDs, and other UI regions. Neo does not receive a dedicated game UI mask/buffer, so the effect depends on the runtime and content."
+  "dlssnr.ui_correction_help": "Requests the runtime’s NR correction for game text, HUDs, and other UI regions. Neo does not receive a dedicated game UI mask/buffer, so the effect depends on the runtime and content.",
+  "interpolation.boost": "Boost",
+  "interpolation.boost_help": "Speeds up supported RIFE models.\nEffective at x2.5 and above. Output can differ slightly.",
+  "load_detection.title": "Load Detection",
+  "load_detection.help": "ON: stop capture after sustained critical overload. OFF: disable only automatic Stop and keep playback running.",
+  "capture.target_missing": "The capture target is no longer available.",
+  "filter.settings": "Filter settings",
+  "tensorrt.engine_building": "Preparing TensorRT engine",
+  "tensorrt.engine_current": "Building the engine for the current ONNX model.",
+  "tensorrt.engine_waiting_next": "Waiting for the next ONNX model to begin processing.",
+  "tensorrt.engine_label": "Engine",
+  "tensorrt.engine_elapsed": "Engine build elapsed",
+  "tensorrt.stop_requested": "Stop requested. Capture will close after the current TensorRT operation finishes.",
+  "tensorrt.switch_failed": "TensorRT switch failed; the current backend remains active",
+  "tensorrt.backend_help": "NVIDIA Tensor Core inference. Unsupported models fall back to DirectML.",
+  "neoarc.backend_help": "Intel Arc GPU inference. Unsupported models and failures use DirectML."
 }

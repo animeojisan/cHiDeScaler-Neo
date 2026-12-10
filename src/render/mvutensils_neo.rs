@@ -233,10 +233,16 @@ impl PortableBackendLibrary {
             return Err("MVUtensils-Neo Backend Pack is too old for mixed analysis precision; install v847 or newer".into());
         }
         if options.degrain.async_pipeline && self.features & FEATURE_CPU_PIPELINE == 0 {
-            return Err("MVUtensils-Neo Backend Pack is too old for CPU Pipeline; install v847 or newer".into());
+            return Err(
+                "MVUtensils-Neo Backend Pack is too old for CPU Pipeline; install v847 or newer"
+                    .into(),
+            );
         }
         if options.degrain.highres_fast && self.features & FEATURE_HIGHRES_FAST == 0 {
-            return Err("MVUtensils-Neo Backend Pack is too old for High-res Fast; install v847 or newer".into());
+            return Err(
+                "MVUtensils-Neo Backend Pack is too old for High-res Fast; install v847 or newer"
+                    .into(),
+            );
         }
         let desc = options.backend_desc();
         let mut plugin = layout
@@ -788,21 +794,19 @@ impl Options {
         // `analysis_precision` key, preserve the legacy all-16-bit analysis
         // path.  New stages default to 8/8, and users can explicitly select
         // 16-bit Degrain + 8-bit analysis for the fast mixed-precision path.
-        let analysis_fallback = if params.contains_key("precision")
-            && !params.contains_key("analysis_precision")
-        {
-            out.degrain.precision_bits
-        } else {
-            out.degrain.analysis_precision_bits
-        };
+        let analysis_fallback =
+            if params.contains_key("precision") && !params.contains_key("analysis_precision") {
+                out.degrain.precision_bits
+            } else {
+                out.degrain.analysis_precision_bits
+            };
         out.degrain.analysis_precision_bits =
             integer("analysis_precision", analysis_fallback.into())?
                 .try_into()
                 .map_err(|_| "analysis_precision is out of range")?;
         out.degrain.async_pipeline =
             integer("cpu_pipeline", out.degrain.async_pipeline.into())? != 0;
-        out.degrain.highres_fast =
-            integer("highres_fast", out.degrain.highres_fast.into())? != 0;
+        out.degrain.highres_fast = integer("highres_fast", out.degrain.highres_fast.into())? != 0;
         let weight_count = usize::from(out.degrain.radius) * 2 + 1;
         if (0..weight_count).any(|index| params.contains_key(&format!("weight_{index}"))) {
             let mut weights = Vec::with_capacity(weight_count);

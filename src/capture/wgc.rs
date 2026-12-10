@@ -68,9 +68,16 @@ pub struct FrameBuf {
 }
 
 impl FrameBuf {
-    pub fn has_pixels(&self)->bool{self.gpu.is_some()||!self.data.is_empty()}
-    pub fn ensure_host(&mut self)->Result<()> {
-        if self.data.is_empty() {if let Some(view)=self.gpu.as_ref(){self.data=view.read_rgba(self.w,self.h)?;self.gpu=None;}}
+    pub fn has_pixels(&self) -> bool {
+        self.gpu.is_some() || !self.data.is_empty()
+    }
+    pub fn ensure_host(&mut self) -> Result<()> {
+        if self.data.is_empty() {
+            if let Some(view) = self.gpu.as_ref() {
+                self.data = view.read_rgba(self.w, self.h)?;
+                self.gpu = None;
+            }
+        }
         Ok(())
     }
 
@@ -759,18 +766,44 @@ impl GraphicsCaptureApiHandler for Handler {
             .unwrap()
             .pop()
             .unwrap_or_else(|| std::mem::take(&mut self.scratch));
-        let mut gpu=None;
-        let (w,h)=if self.shared.gpu_delivery.load(Ordering::Acquire)&&!self.shared.hdr.load(Ordering::Relaxed) {
-            let(x0,y0,x1,y1)=valid_crop.map(|c|(c.x0,c.y0,c.x1,c.y1)).unwrap_or((0,0,frame.width(),frame.height()));
-            match super::wgc_gpu::Snapshot::copy(frame,(x0,y0,x1-x0,y1-y0),&mut self.gpu_pool) {
-                Ok(snapshot)=>{
-                    let(cw,ch)=(snapshot.w,snapshot.h);let(w,h)=pixel_lock.unwrap_or((cw,ch));
-                    gpu=Some(super::wgc_gpu::View{snapshot,left:0,top:0,content_w:cw.min(w),content_h:ch.min(h),black_extent:None});
-                    frame_data.clear();((w+w%2)as i32,(h+h%2)as i32)
+        let mut gpu = None;
+        let (w, h) = if self.shared.gpu_delivery.load(Ordering::Acquire)
+            && !self.shared.hdr.load(Ordering::Relaxed)
+        {
+            let (x0, y0, x1, y1) = valid_crop.map(|c| (c.x0, c.y0, c.x1, c.y1)).unwrap_or((
+                0,
+                0,
+                frame.width(),
+                frame.height(),
+            ));
+            match super::wgc_gpu::Snapshot::copy(
+                frame,
+                (x0, y0, x1 - x0, y1 - y0),
+                &mut self.gpu_pool,
+            ) {
+                Ok(snapshot) => {
+                    let (cw, ch) = (snapshot.w, snapshot.h);
+                    let (w, h) = pixel_lock.unwrap_or((cw, ch));
+                    gpu = Some(super::wgc_gpu::View {
+                        snapshot,
+                        left: 0,
+                        top: 0,
+                        content_w: cw.min(w),
+                        content_h: ch.min(h),
+                        black_extent: None,
+                    });
+                    frame_data.clear();
+                    ((w + w % 2) as i32, (h + h % 2) as i32)
                 }
-                Err(error)=>{log::warn!("wgc-gpu-snapshot-fallback: reason={error:#} action=staging-map");self.shared.gpu_delivery.store(false,Ordering::Release);self.copy_frame_to_vec(frame,valid_crop,pixel_lock,&mut frame_data)?}
+                Err(error) => {
+                    log::warn!("wgc-gpu-snapshot-fallback: reason={error:#} action=staging-map");
+                    self.shared.gpu_delivery.store(false, Ordering::Release);
+                    self.copy_frame_to_vec(frame, valid_crop, pixel_lock, &mut frame_data)?
+                }
             }
-        }else{self.copy_frame_to_vec(frame, valid_crop, pixel_lock, &mut frame_data)?};
+        } else {
+            self.copy_frame_to_vec(frame, valid_crop, pixel_lock, &mut frame_data)?
+        };
         let pad_key = (base_size.0, base_size.1, w as u32, h as u32);
         if (w as u32, h as u32) != base_size && self.last_pad_log != Some(pad_key) {
             log::info!(
@@ -795,7 +828,7 @@ impl GraphicsCaptureApiHandler for Handler {
                 source_time_100ns,
                 ..FrameBuf::default()
             };
-            queued.gpu=gpu;
+            queued.gpu = gpu;
             queued.data = frame_data;
             let mut q = self.shared.queue.lock().unwrap();
             // v795: WGC may notify the same decoded video picture more than once
@@ -822,7 +855,7 @@ impl GraphicsCaptureApiHandler for Handler {
                     let mut recycled = std::mem::replace(&mut back.data, queued.data);
                     recycled.clear();
                     self.shared.recycled_data.lock().unwrap().push(recycled);
-                    back.gpu=queued.gpu;
+                    back.gpu = queued.gpu;
                     back.seq = queued.seq;
                     back.received_at = queued.received_at;
                     back.source_time_100ns = queued.source_time_100ns;
@@ -847,7 +880,7 @@ impl GraphicsCaptureApiHandler for Handler {
             }
         } else {
             let mut buf = self.shared.buf.lock().unwrap();
-            buf.gpu=gpu;
+            buf.gpu = gpu;
             buf.w = w;
             buf.h = h;
             buf.crop_base_w = base_size.0 as i32;
@@ -891,7 +924,11 @@ impl GraphicsCaptureApiHandler for Handler {
                     self.diag_arrival_max_ms,
                     self.diag_source_ms / intervals,
                     self.diag_source_max_ms,
-                    if self.shared.gpu_delivery.load(Ordering::Acquire){"d3d11-owned-snapshot"}else{"d3d11-staging-map-to-host"},
+                    if self.shared.gpu_delivery.load(Ordering::Acquire) {
+                        "d3d11-owned-snapshot"
+                    } else {
+                        "d3d11-staging-map-to-host"
+                    },
                     self.shared.gpu_delivery.load(Ordering::Acquire),
                 );
                 self.diag_frames = 0;
@@ -971,14 +1008,18 @@ fn copy_user_cropped_frame(source: &FrameBuf, out: &mut FrameBuf, crop: CaptureC
     out.received_at = source.received_at;
     out.source_time_100ns = source.source_time_100ns;
 
-    out.gpu=None;
-    if let Some(view)=source.gpu.as_ref() {
-        let mut view=view.clone();
-        let left=applied.left;let top=applied.top;
-        view.left+=left;view.top+=top;
-        view.content_w=applied.content_w.min(view.content_w.saturating_sub(left));
-        view.content_h=applied.content_h.min(view.content_h.saturating_sub(top));
-        out.gpu=Some(view);out.data.clear();return true;
+    out.gpu = None;
+    if let Some(view) = source.gpu.as_ref() {
+        let mut view = view.clone();
+        let left = applied.left;
+        let top = applied.top;
+        view.left += left;
+        view.top += top;
+        view.content_w = applied.content_w.min(view.content_w.saturating_sub(left));
+        view.content_h = applied.content_h.min(view.content_h.saturating_sub(top));
+        out.gpu = Some(view);
+        out.data.clear();
+        return true;
     }
     // Fast path keeps v576's ordinary no-crop copy exactly simple.
     if !crop.enabled && out_w == src_w && out_h == source.h as usize {
@@ -1064,11 +1105,27 @@ fn start_monitor_region_capture_control(
 }
 
 impl WgcSource {
-    pub fn disable_gpu_delivery(&self){self.shared.gpu_failed.store(true,Ordering::Release);self.shared.gpu_delivery.store(false,Ordering::Release);}
-    pub fn set_gpu_delivery(&self,enabled:bool){
-        let failed=self.shared.gpu_failed.load(Ordering::Acquire);let active=enabled&&!failed;
-        let previous=self.shared.gpu_delivery.swap(active,Ordering::AcqRel);
-        if previous!=active{log::info!("wgc-pixel-delivery-policy: requested={} active={} session_gpu_failed={} route={}",enabled,active,failed,if active{"d3d11-owned-snapshot"}else{"d3d11-staging-map-to-host"});}
+    pub fn disable_gpu_delivery(&self) {
+        self.shared.gpu_failed.store(true, Ordering::Release);
+        self.shared.gpu_delivery.store(false, Ordering::Release);
+    }
+    pub fn set_gpu_delivery(&self, enabled: bool) {
+        let failed = self.shared.gpu_failed.load(Ordering::Acquire);
+        let active = enabled && !failed;
+        let previous = self.shared.gpu_delivery.swap(active, Ordering::AcqRel);
+        if previous != active {
+            log::info!(
+                "wgc-pixel-delivery-policy: requested={} active={} session_gpu_failed={} route={}",
+                enabled,
+                active,
+                failed,
+                if active {
+                    "d3d11-owned-snapshot"
+                } else {
+                    "d3d11-staging-map-to-host"
+                }
+            );
+        }
     }
 
     /// Start capturing `hwnd`. WGC remains at the stable native/high-Hz request;
@@ -1704,7 +1761,7 @@ impl WgcSource {
             return false;
         }
         if !self.shared.crop_enabled.load(Ordering::Acquire) {
-            out.gpu=buf.gpu.clone();
+            out.gpu = buf.gpu.clone();
             out.w = buf.w;
             out.h = buf.h;
             out.capture_w = buf.w;
