@@ -23,7 +23,7 @@ cHiDeScaler-Neo captures a Windows application window and applies real-time GLSL
 * Newly developed **NeoAMD** ONNX backend (**1.5–2× faster than DirectML**)
 * Newly developed **NeoARC** ONNX backend (**5× faster than DirectML**)
 * Optional TensorRT backend for GeForce RTX 20 / 30 / 40 / 50 Series
-* RIFE / DRBA frame interpolation (x2–x5)
+* RIFE / DRBA frame interpolation (x2–x15)
 * FPS limit / duplicate-frame reduction
 * Draw Stabilization / VSync / capture-resolution controls
 * Multi-language GUI and portable configuration
@@ -87,7 +87,7 @@ cHiDeScaler-Neo は、PC上の任意のウィンドウをリアルタイムに�
 * 新開発のNeoAMD ONNXバックエンド（DirectML比1.5～2倍高速）
 * 新開発のNeoARC ONNXバックエンド（DirectML比5倍高速）
 * GeForce RTX 20 / 30 / 40 / 50シリーズ向けオプションTensorRTバックエンド
-* RIFE / DRBA フレーム補間（x2～x5）
+* RIFE / DRBA フレーム補間（x2～x15）
 * FPS上限 / 重複フレーム削減
 * 描画安定化 / VSync / キャプチャ解像度設定
 * 多言語GUI / ポータブル設定
