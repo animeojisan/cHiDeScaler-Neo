@@ -34,7 +34,7 @@ The bundled `presets.json`, GLSL shaders, and ONNX models are kept together so t
 
 ## :clapper: Introduction Video (YouTube)
 
-[![cHiDeScaler-Neo Introduction Video](img/cHiDeScaler-Neo-001.jpg)](https://youtu.be/Bb6-fWmoIh8)
+[![cHiDeScaler-Neo Introduction Video](img/cHiDeScaler-Neo-002.jpg)](https://youtu.be/Bb6-fWmoIh8)
 
 ## Build
 
@@ -98,7 +98,7 @@ cHiDeScaler-Neo は、PC上の任意のウィンドウをリアルタイムに�
 
 :clapper:紹介動画（YouTube）
 ---
-[![cHiDeScaler-Neo 紹介動画](img/cHiDeScaler-Neo-001.jpg)](https://youtu.be/Bb6-fWmoIh8)
+[![cHiDeScaler-Neo 紹介動画](img/cHiDeScaler-Neo-002.jpg)](https://youtu.be/Bb6-fWmoIh8)
 
 ## ビルド
 
